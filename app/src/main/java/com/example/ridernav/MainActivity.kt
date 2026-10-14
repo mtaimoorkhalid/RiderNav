@@ -1132,6 +1132,16 @@ class MainActivity : ComponentActivity() {
             }
             if (model.active && model.following) Text(
                 "Zoom is remembered for your next rides.", fontSize = 12.sp, color = Muted)
+            Text("Follow me again after moving", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = Muted, modifier = Modifier.padding(top = 4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0, 50, 100, 200).forEach { meters ->
+                    ControlTile(if (meters == 0) "Off" else "$meters m", null, null, Modifier.weight(1f),
+                        selected = model.autoFollowMeters == meters) { model.chooseAutoFollow(meters) }
+                }
+            }
+            Text("After you move the map, it snaps back to you once you have ridden this far " +
+                "without touching it.", fontSize = 12.sp, color = Muted)
             Text("Map style", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted,
                 modifier = Modifier.padding(top = 4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

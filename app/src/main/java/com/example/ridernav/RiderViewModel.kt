@@ -76,6 +76,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private var practiceOnStart = false
     private var replaySession: ReplayRouteSession? = null
     private var smoothedSpeed = 0.0
+    /** Where the rider was when they last touched the map; distance from here triggers auto-follow. */
+    private var freeLookAnchor: Point? = null
     private var searchJob: Job? = null
     private var searchSerial = 0L
     private var routeSerial = 0L
@@ -125,6 +127,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     /** The rider's own zoom preference while following, added to the speed-based zoom. */
     var zoomOffset by mutableStateOf(prefs.getFloat("zoomOffset", 0f).toDouble())
+        private set
+    /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
+    var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
         private set
     var offlineState by mutableStateOf<OfflineState>(OfflineState.Checking)
         private set
@@ -194,8 +199,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             matcher = locationMatcherResult
             val location = locationMatcherResult.enhancedLocation
             location.speed?.takeIf { it.isFinite() && it >= 0.0 }?.let { smoothedSpeed = smoothedSpeed * 0.7 + it * 0.3 }
-            currentPoint = Point.fromLngLat(location.longitude, location.latitude)
+            val here = Point.fromLngLat(location.longitude, location.latitude)
+            currentPoint = here
             locationRevision++
+            // Gloves-friendly: after looking around, the map follows again once the rider has
+            // moved far enough. Every new touch restarts the distance, so browsing isn't interrupted.
+            val anchor = freeLookAnchor
+            if (!following && anchor != null && autoFollowMeters > 0 &&
+                distanceBetween(anchor, here) >= autoFollowMeters) recenter()
         }
     }
     private val progressObserver = object : RouteProgressObserver {
@@ -713,17 +724,25 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun recenter() {
+        freeLookAnchor = null
         following = active
         wantOverview = false
         cameraCommand++
     }
     fun overview() {
+        freeLookAnchor = if (active) currentPoint else null
         following = false
         wantOverview = true
         cameraCommand++
     }
     fun userMovedMap() {
-        if (active && following) following = false
+        if (!active) return
+        following = false
+        freeLookAnchor = currentPoint
+    }
+    fun chooseAutoFollow(meters: Int) {
+        autoFollowMeters = meters
+        prefs.edit().putInt("autoFollowMeters", meters).apply()
     }
     fun clearRoute() {
         if (active) stop()
