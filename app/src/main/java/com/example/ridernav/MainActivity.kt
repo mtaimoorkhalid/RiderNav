@@ -123,6 +123,13 @@ import com.mapbox.maps.plugin.locationcomponent.location
 import com.mapbox.maps.plugin.logo.logo
 import com.mapbox.maps.plugin.scalebar.scalebar
 import com.mapbox.navigation.ui.maps.NavigationStyles
+import com.mapbox.navigation.ui.maps.route.RouteLayerConstants
+import com.mapbox.navigation.ui.maps.route.line.api.MapboxRouteLineApi
+import com.mapbox.navigation.ui.maps.route.line.api.MapboxRouteLineView
+import com.mapbox.navigation.ui.maps.route.line.model.MapboxRouteLineApiOptions
+import com.mapbox.navigation.ui.maps.route.line.model.MapboxRouteLineViewOptions
+import com.mapbox.navigation.ui.maps.route.line.model.RouteLineColorResources
+import com.mapbox.navigation.ui.maps.route.line.model.RouteLineScaleExpressions
 import com.mapbox.navigation.ui.maps.location.NavigationLocationProvider
 import com.mapbox.navigation.base.trip.model.RouteProgressState
 import com.mapbox.navigation.ui.maps.route.arrow.api.MapboxRouteArrowApi
@@ -130,6 +137,10 @@ import com.mapbox.navigation.ui.maps.route.arrow.api.MapboxRouteArrowView
 import com.mapbox.navigation.ui.maps.route.arrow.model.RouteArrowOptions
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: RiderViewModel
@@ -147,7 +158,13 @@ class MainActivity : ComponentActivity() {
     private var lastLocationAnimationAt = 0L
     private val routeArrowApi = MapboxRouteArrowApi()
     private var routeArrowView: MapboxRouteArrowView? = null
-    private var lines: PolylineAnnotationManager? = null
+    // The route line fades out behind the rider as the ride progresses.
+    private val routeLineApi = MapboxRouteLineApi(
+        MapboxRouteLineApiOptions.Builder().vanishingRouteLineEnabled(true).build())
+    private var routeLineView: MapboxRouteLineView? = null
+    private var routeGeometry: List<Point> = emptyList()
+    private var smoothBearing: Double? = null
+    private var lastFollowFrame = 0L
     private var markers: CircleAnnotationManager? = null
     private var cameraSerial = 0L
     private var initiallyCentered = false
@@ -166,7 +183,12 @@ class MainActivity : ComponentActivity() {
         if (model.active) {
             // This callback receives the animated puck position on every rendering frame.
             // Following that position keeps the camera and puck aligned through bends.
-            if (model.following && screenVisible) followRenderedPosition()
+            if (screenVisible) {
+                map.mapboxMap.style?.let { style ->
+                    routeLineView?.renderRouteLineUpdate(style, routeLineApi.updateTraveledRouteLine(point))
+                }
+                if (model.following) followRenderedPosition()
+            }
         } else model.onMapPosition(point)
     }
     private val bearingListener = OnIndicatorBearingChangedListener { bearing ->
@@ -334,9 +356,8 @@ class MainActivity : ComponentActivity() {
         nightMap = night
         styleReady = false
         highlightedFor = null
-        lines?.let { map.annotations.removeAnnotationManager(it) }
         markers?.let { map.annotations.removeAnnotationManager(it) }
-        lines = null
+        routeLineView = null
         markers = null
         routeArrowView = null
         val halo = if (night) "#1B232C" else "#FFFFFF"
@@ -424,13 +445,30 @@ class MainActivity : ComponentActivity() {
                     stop { literal(18.0); literal(4.5) }
                 })
             })
-            lines = map.annotations.createPolylineAnnotationManager(
-                annotationConfig = AnnotationConfig(belowLayerId = labels ?: "rider-house-numbers",
-                    layerId = "rider-route-line")
-            )
+            val routeBlue = android.graphics.Color.rgb(22, 118, 234)
+            val routeColors = RouteLineColorResources.Builder()
+                .routeDefaultColor(routeBlue)
+                .routeLowCongestionColor(routeBlue)
+                .routeModerateCongestionColor(routeBlue)
+                .routeHeavyCongestionColor(routeBlue)
+                .routeSevereCongestionColor(routeBlue)
+                .routeUnknownCongestionColor(routeBlue)
+                .routeCasingColor(android.graphics.Color.WHITE)
+                .routeLineTraveledColor(android.graphics.Color.TRANSPARENT)
+                .routeLineTraveledCasingColor(android.graphics.Color.TRANSPARENT)
+                .build()
+            routeLineView = MapboxRouteLineView(MapboxRouteLineViewOptions.Builder(this)
+                .routeLineColorResources(routeColors)
+                .scaleExpressions(RouteLineScaleExpressions.Builder()
+                    .routeLineScaleExpression(lineWidth(2.5, 4.0, 6.5, 10.0))
+                    .routeTrafficLineScaleExpression(lineWidth(2.5, 4.0, 6.5, 10.0))
+                    .routeCasingLineScaleExpression(lineWidth(4.0, 6.0, 9.5, 14.0))
+                    .build())
+                .routeLineBelowLayerId(labels ?: "rider-house-numbers")
+                .build())
             @Suppress("DEPRECATION")
             val arrowOptions = RouteArrowOptions.Builder(this)
-                .withAboveLayerId("rider-route-line")
+                .withAboveLayerId(RouteLayerConstants.TOP_LEVEL_ROUTE_LINE_LAYER_ID)
                 .withArrowColor(android.graphics.Color.WHITE)
                 .withArrowCasingColor(android.graphics.Color.rgb(20, 72, 117))
                 .withArrowShaftScalingExpression(arrowScale(1.7, 8.5))
@@ -614,13 +652,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun drawRoute() {
-        lines?.deleteAll()
-        val points = routePoints()
-        if (points.size >= 2) {
-            lines?.create(PolylineAnnotationOptions()
-                .withPoints(points).withLineColor("#D5EFFF").withLineWidth(10.0))
-            lines?.create(PolylineAnnotationOptions()
-                .withPoints(points).withLineColor("#1676EA").withLineWidth(6.5))
+        if (routeLineView == null) return
+        routeGeometry = routePoints()
+        val route = model.chosenRoute
+        if (route == null) routeLineApi.clearRouteLine { result ->
+            map.mapboxMap.style?.let { routeLineView?.renderClearRouteLineValue(it, result) }
+        } else routeLineApi.setNavigationRoutes(listOf(route)) { result ->
+            map.mapboxMap.style?.let { routeLineView?.renderRouteDrawData(it, result) }
         }
     }
     private fun drawMarkers() {
@@ -678,12 +716,46 @@ class MainActivity : ComponentActivity() {
         if (!model.active || !model.following || !screenVisible || !styleReady) return
         // Follow the rendered puck every frame. Zoom and tilt drift towards the speed-based
         // target a little each frame, so speeding up or arriving changes the view smoothly.
+        // Frame-rate independent easing: the map turns towards the road ahead over about
+        // a second instead of copying every wobble of the arrow, so curves stay calm.
+        val now = SystemClock.uptimeMillis()
+        val seconds = if (lastFollowFrame == 0L) 0.016 else ((now - lastFollowFrame) / 1000.0).coerceIn(0.0, 0.1)
+        lastFollowFrame = now
         val camera = map.mapboxMap.cameraState
+        val target = lookAheadBearing(point) ?: renderedBearing ?: camera.bearing
+        val current = smoothBearing ?: camera.bearing
+        val turnEase = 1 - exp(-seconds / 0.8)
+        val bearing = (current + angleBetween(current, target) * turnEase).mod(360.0)
+        smoothBearing = bearing
+        val viewEase = 1 - exp(-seconds / 0.9)
         map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
-            .zoom(camera.zoom + (model.followZoom - camera.zoom) * 0.06)
-            .pitch(camera.pitch + (model.followPitch - camera.pitch) * 0.06)
+            .zoom(camera.zoom + (model.followZoom - camera.zoom) * viewEase)
+            .pitch(camera.pitch + (model.followPitch - camera.pitch) * viewEase)
             .padding(followInsets())
-            .bearing(renderedBearing ?: camera.bearing).build())
+            .bearing(bearing).build())
+    }
+
+    /** Direction from the rider to a point 40 m further along the route, which changes gently on curves. */
+    private fun lookAheadBearing(from: Point): Double? {
+        val points = routeGeometry
+        val progress = model.latestProgress ?: return null
+        if (points.size < 2 || progress.currentState == RouteProgressState.OFF_ROUTE) return null
+        var remaining = 40.0
+        var previous = from
+        for (i in (progress.currentRouteGeometryIndex + 1).coerceAtLeast(1) until points.size) {
+            val next = points[i]
+            val step = distanceBetween(previous, next)
+            if (step >= remaining) {
+                val f = remaining / step
+                val ahead = Point.fromLngLat(previous.longitude() + (next.longitude() - previous.longitude()) * f,
+                    previous.latitude() + (next.latitude() - previous.latitude()) * f)
+                return bearingBetween(from, ahead)
+            }
+            remaining -= step
+            previous = next
+        }
+        // Close to the end: only trust the remaining stretch if it is long enough to have a direction.
+        return if (40.0 - remaining > 8.0) bearingBetween(from, previous) else null
     }
     /** Places the rider in the lower part of the map, leaving more road ahead in view. */
     private fun followInsets(): EdgeInsets {
@@ -712,7 +784,8 @@ class MainActivity : ComponentActivity() {
         cameraSerial++
         map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
             .zoom(if (model.active) model.followZoom else 16.5)
-            .bearing(if (model.active) renderedBearing ?: model.matcher?.enhancedLocation?.bearing ?: 0.0 else 0.0)
+            .bearing(if (model.active) (lookAheadBearing(point) ?: renderedBearing ?: model.matcher?.enhancedLocation?.bearing ?: 0.0)
+                .also { smoothBearing = it } else 0.0)
             .pitch(if (model.active) model.followPitch else 0.0)
             .padding(if (model.active) followInsets() else overlayInsets()).build())
     }
@@ -782,7 +855,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         LaunchedEffect(model.latestProgress, model.routeRevision, model.active, styleReady, screenVisible) {
-            if (styleReady && screenVisible) drawManeuverArrow()
+            if (styleReady && screenVisible) {
+                drawManeuverArrow()
+                model.latestProgress?.takeIf { model.active }?.let { progress ->
+                    routeLineApi.updateWithRouteProgress(progress) { result ->
+                        map.mapboxMap.style?.let { routeLineView?.renderRouteLineUpdate(it, result) }
+                    }
+                }
+            }
+        }
+        // Starting or ending a ride redraws the full route (nothing ridden yet / preview again).
+        LaunchedEffect(model.active) {
+            if (styleReady && screenVisible) drawRoute()
         }
         LaunchedEffect(model.destination, model.fromAddress, model.fromGps, styleReady, screenVisible) {
             if (styleReady && screenVisible) {
@@ -1432,6 +1516,29 @@ class MainActivity : ComponentActivity() {
     }
 
 }
+
+/** Route line width by zoom: at 10, 14, 17 and 20. */
+private fun lineWidth(z10: Double, z14: Double, z17: Double, z20: Double): Expression = Expression.interpolate {
+    exponential { literal(1.5) }
+    zoom()
+    stop { literal(10.0); literal(z10) }
+    stop { literal(14.0); literal(z14) }
+    stop { literal(17.0); literal(z17) }
+    stop { literal(20.0); literal(z20) }
+}
+
+/** Compass direction from [a] to [b], in degrees. */
+private fun bearingBetween(a: Point, b: Point): Double {
+    val lat1 = Math.toRadians(a.latitude())
+    val lat2 = Math.toRadians(b.latitude())
+    val dLon = Math.toRadians(b.longitude() - a.longitude())
+    val y = sin(dLon) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+    return Math.toDegrees(atan2(y, x)).mod(360.0)
+}
+
+/** The shortest turn from [from] to [to], between -180 and 180 degrees. */
+private fun angleBetween(from: Double, to: Double): Double = ((to - from + 540.0).mod(360.0)) - 180.0
 
 /** Zoom-based size curve for the maneuver arrow, the same shape the Mapbox SDK uses. */
 private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Expression.interpolate {
