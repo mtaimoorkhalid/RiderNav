@@ -1,0 +1,555 @@
+package com.example.ridernav
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location as AndroidLocation
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import com.mapbox.common.MapboxOptions
+import com.mapbox.common.location.Location
+import com.mapbox.geojson.Point
+import com.mapbox.navigation.base.options.NavigationOptions
+import com.mapbox.navigation.base.route.NavigationRoute
+import com.mapbox.navigation.base.trip.model.RouteProgress
+import com.mapbox.navigation.base.trip.model.RouteProgressState
+import com.mapbox.navigation.core.MapboxNavigationProvider
+import com.mapbox.navigation.core.directions.session.RoutesObserver
+import com.mapbox.navigation.core.trip.session.LocationMatcherResult
+import com.mapbox.navigation.core.trip.session.LocationObserver
+import com.mapbox.navigation.core.trip.session.RouteProgressObserver
+import com.mapbox.navigation.core.trip.session.VoiceInstructionsObserver
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+data class RiderGuidance(
+    val instruction: String = "Starting guidance…",
+    val road: String = "",
+    val sign: TurnSign = TurnSign(),
+    val turnDistance: String = "",
+    val thenRoad: String = "",
+    val thenSign: TurnSign? = null,
+    val remaining: String = "",
+    val eta: String = ""
+)
+
+class RiderViewModel(application: Application) : AndroidViewModel(application) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val token = application.getString(R.string.mapbox_access_token).trim()
+    private val navigation = run {
+        MapboxOptions.accessToken = token
+        MapboxNavigationProvider.create(NavigationOptions.Builder(application).build())
+    }
+    private val planner = BikeRoutePlanner(navigation)
+    private val addresses = AddressSearch(token)
+    private val voice = VoiceGuide(application) { voiceStatus = it }
+    private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
+    private var searchJob: Job? = null
+    private var searchSerial = 0L
+    private var routeSerial = 0L
+    private var requestId: Long? = null
+    private var previewOrigin: Point? = null
+    private var closed = false
+    private var arrivalQueued = false
+    private var legIndex = 0
+    private var stepIndex = 0
+    private var lastSpokenKey = ""
+
+    var fromGps by mutableStateOf(true)
+        private set
+    var fromQuery by mutableStateOf("")
+        private set
+    var toQuery by mutableStateOf("")
+        private set
+    var fromAddress by mutableStateOf<RiderAddress?>(null)
+        private set
+    var destination by mutableStateOf<RiderAddress?>(null)
+        private set
+    var searchField by mutableStateOf<AddressField?>(null)
+        private set
+    var searchResults by mutableStateOf<List<RiderAddress>>(emptyList())
+        private set
+    var searching by mutableStateOf(false)
+        private set
+    var searchError by mutableStateOf("")
+        private set
+    var routing by mutableStateOf(false)
+        private set
+    var routes by mutableStateOf<List<NavigationRoute>>(emptyList())
+        private set
+    var selectedIndex by mutableStateOf(0)
+        private set
+    var active by mutableStateOf(false)
+        private set
+    var following by mutableStateOf(false)
+        private set
+    var voiceEnabled by mutableStateOf(false)
+        private set
+    var voiceStatus by mutableStateOf("Preparing voice…")
+        private set
+    var status by mutableStateOf(
+        if (token.isBlank()) "Mapbox token missing. Add MAPBOX_ACCESS_TOKEN to local.properties."
+        else "Enter a destination address, including the house number."
+    )
+        private set
+    var recents by mutableStateOf(RiderAddress.listFromJson(prefs.getString("recents", null)))
+        private set
+    var guidance by mutableStateOf(RiderGuidance())
+        private set
+    var currentPoint by mutableStateOf<Point?>(null)
+        private set
+    var matcher by mutableStateOf<LocationMatcherResult?>(null)
+        private set
+    var latestProgress by mutableStateOf<RouteProgress?>(null)
+        private set
+    var locationRevision by mutableStateOf(0L)
+        private set
+    var routeRevision by mutableStateOf(0L)
+        private set
+    var cameraCommand by mutableStateOf(0L)
+        private set
+    var wantOverview by mutableStateOf(false)
+        private set
+
+    val chosenRoute: NavigationRoute? get() = routes.getOrNull(selectedIndex)
+    val canFindRoute: Boolean get() = !active && !routing && destination != null &&
+            (fromGps || fromAddress != null)
+    val canStart: Boolean get() = !active && !routing && chosenRoute != null && destination != null
+    val canSwap: Boolean get() = !active && !fromGps
+
+    private val locationObserver = object : LocationObserver {
+        override fun onNewRawLocation(rawLocation: Location) {}
+        override fun onNewLocationMatcherResult(locationMatcherResult: LocationMatcherResult) {
+            if (!active || closed) return
+            matcher = locationMatcherResult
+            val location = locationMatcherResult.enhancedLocation
+            currentPoint = Point.fromLngLat(location.longitude, location.latitude)
+            locationRevision++
+        }
+    }
+    private val progressObserver = object : RouteProgressObserver {
+        override fun onRouteProgressChanged(routeProgress: RouteProgress) {
+            if (active && !closed) updateProgress(routeProgress)
+        }
+    }
+    private val routesObserver = RoutesObserver { update ->
+        if (active && !closed && update.navigationRoutes.isNotEmpty()) {
+            voice.stop()
+            latestProgress = null
+            routes = update.navigationRoutes
+            selectedIndex = 0
+            routeRevision++
+            lastSpokenKey = ""
+        }
+    }
+    private val voiceObserver = VoiceInstructionsObserver { instructions ->
+        if (active && voiceEnabled && !closed) {
+            val text = instructions.announcement()
+            if (!text.isNullOrBlank()) {
+                val key = "$legIndex:$stepIndex:$text"
+                if (key != lastSpokenKey) {
+                    lastSpokenKey = key
+                    voice.speak(text)
+                }
+            }
+        }
+    }
+
+    init {
+        navigation.setContinuousAlternativesEnabled(false)
+        navigation.setRerouteEnabled(true)
+        navigation.registerLocationObserver(locationObserver)
+        navigation.registerRouteProgressObserver(progressObserver)
+        navigation.registerRoutesObserver(routesObserver)
+        navigation.registerVoiceInstructionsObserver(voiceObserver)
+    }
+
+    fun hasLocationPermission(): Boolean = listOf(
+        Manifest.permission.ACCESS_FINE_LOCATION,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    ).any { ContextCompat.checkSelfPermission(getApplication(), it) == PackageManager.PERMISSION_GRANTED }
+
+    fun onMapPosition(point: Point) {
+        if (active || closed) return
+        currentPoint = point
+        locationRevision++
+    }
+
+    fun editFrom(text: String) {
+        if (active) return
+        fromGps = false
+        fromQuery = text
+        fromAddress = null
+        invalidatePreview()
+        search(AddressField.FROM, debounceMillis = 350)
+    }
+    fun enterFromAddress() {
+        if (active) return
+        dismissSearch()
+        fromGps = false
+        fromQuery = ""
+        fromAddress = null
+        invalidatePreview()
+    }
+    fun useGps() {
+        if (active) return
+        dismissSearch()
+        fromGps = true
+        fromQuery = ""
+        fromAddress = null
+        invalidatePreview()
+    }
+    fun editTo(text: String) {
+        if (active) return
+        toQuery = text
+        destination = null
+        invalidatePreview()
+        search(AddressField.TO, debounceMillis = 350)
+    }
+    fun swapAddresses() {
+        if (!canSwap) return
+        dismissSearch()
+        val address = fromAddress
+        val query = fromQuery
+        fromAddress = destination
+        fromQuery = toQuery
+        destination = address
+        toQuery = query
+        invalidatePreview()
+    }
+
+    /** Looks up suggestions for [field]. Typing waits [debounceMillis] so each keystroke is not a request. */
+    fun search(field: AddressField, debounceMillis: Long = 0L) {
+        if (active) return
+        val query = (if (field == AddressField.FROM) fromQuery else toQuery).trim()
+        val serial = ++searchSerial
+        searchJob?.cancel()
+        searchJob = null
+        if (searchField != field) searchResults = emptyList()
+        searchField = field
+        searchError = ""
+        if (query.length < 3) {
+            searching = false
+            searchResults = emptyList()
+            return
+        }
+        searching = true
+        searchJob = scope.launch {
+            try {
+                delay(debounceMillis)
+                val matches = addresses.search(query, currentPoint)
+                if (serial == searchSerial && !closed) {
+                    searchResults = matches
+                    if (matches.isEmpty()) searchError = "No address found. Try adding the house number."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (serial == searchSerial && !closed) {
+                    searchError = if (error is IOException) {
+                        "Could not reach address search. Check your internet connection."
+                    } else error.message ?: "Address search failed."
+                }
+            } finally {
+                if (serial == searchSerial) searching = false
+            }
+        }
+    }
+
+    fun chooseAddress(field: AddressField, address: RiderAddress) {
+        if (active) return
+        dismissSearch()
+        invalidatePreview()
+        if (field == AddressField.FROM) {
+            fromGps = false
+            fromAddress = address
+            fromQuery = address.fullAddress
+        } else {
+            destination = address
+            toQuery = address.fullAddress
+        }
+        recents = (listOf(address) + recents.filter { it.fullAddress != address.fullAddress }).take(8)
+        prefs.edit().putString("recents", RiderAddress.listToJson(recents)).apply()
+        status = "Address selected. Tap Find cycling routes."
+    }
+
+    fun dismissSearch() {
+        searchSerial++
+        searchJob?.cancel()
+        searchJob = null
+        searching = false
+        searchField = null
+        searchResults = emptyList()
+        searchError = ""
+    }
+
+    private fun invalidatePreview() {
+        latestProgress = null
+        routeSerial++
+        requestId?.let { navigation.cancelRouteRequest(it) }
+        requestId = null
+        routing = false
+        if (routes.isNotEmpty()) {
+            routes = emptyList()
+            routeRevision++
+        }
+        selectedIndex = 0
+        previewOrigin = null
+        status = "Search and select the addresses, then find cycling routes."
+    }
+
+    fun findRoutes(startWhenReady: Boolean = false) {
+        if (active) return
+        val target = destination
+        val origin = if (fromGps) currentPoint else fromAddress?.point
+        if (target == null) {
+            status = "Search and select the To address first."
+            return
+        }
+        if (origin == null) {
+            status = if (fromGps) "Waiting for GPS. Enable phone location and allow precise location." else "Search and select the From address first."
+            return
+        }
+        routeSerial++
+        val serial = routeSerial
+        requestId?.let { navigation.cancelRouteRequest(it) }
+        requestId = null
+        routing = true
+        routes = emptyList()
+        selectedIndex = 0
+        routeRevision++
+        previewOrigin = origin
+        status = "Calculating cycling routes…"
+        requestId = planner.requestRoutes(
+            origin = origin,
+            destination = target.point,
+            originName = if (fromGps) "Current location" else fromAddress?.streetAddress.orEmpty(),
+            destinationName = target.streetAddress,
+            onReady = { result ->
+                if (serial == routeSerial && !closed) {
+                    requestId = null
+                    routing = false
+                    routes = result.sortedBy { it.directionsRoute.distance() }
+                    selectedIndex = 0
+                    routeRevision++
+                    status = "Choose a route, then tap Start navigation."
+                    if (startWhenReady) beginGuidance()
+                }
+            },
+            onError = { message ->
+                if (serial == routeSerial && !closed) {
+                    requestId = null
+                    routing = false
+                    status = message
+                }
+            },
+            onCancelled = {
+                if (serial == routeSerial && !closed) {
+                    requestId = null
+                    routing = false
+                    status = "Route request cancelled."
+                }
+            }
+        )
+    }
+
+    fun selectRoute(index: Int) {
+        if (!active && index in routes.indices) {
+            selectedIndex = index
+            routeRevision++
+        }
+    }
+
+    fun start() {
+        if (!canStart) return
+        val here = currentPoint
+        val origin = previewOrigin
+        if (!hasLocationPermission() || here == null) {
+            status = "Live GPS is required to start navigation."
+            return
+        }
+        if (!fromGps && origin != null && distanceBetween(here, origin) > 150.0) {
+            status = "The chosen From address is ${formatDistance(distanceBetween(here, origin))} away. Use GPS as From to navigate from here."
+            return
+        }
+        if (fromGps && origin != null && distanceBetween(here, origin) > 75.0) {
+            findRoutes(startWhenReady = true)
+        } else beginGuidance()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun beginGuidance() {
+        if (closed || active || !hasLocationPermission()) return
+        val route = chosenRoute ?: return
+        arrivalQueued = false
+        lastSpokenKey = ""
+        latestProgress = null
+        matcher = null
+        active = true
+        following = true
+        wantOverview = false
+        status = "Starting navigation…"
+        guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
+        try {
+            navigation.setNavigationRoutes(listOf(route))
+            navigation.startTripSession()
+            if (voiceEnabled) voice.speak("Starting cycling navigation to ${destination?.streetAddress.orEmpty()}.")
+            cameraCommand++
+        } catch (error: Exception) {
+            active = false
+            following = false
+            navigation.stopTripSession()
+            navigation.setNavigationRoutes(emptyList())
+            status = "Could not start navigation: ${error.message ?: "check location permission"}"
+        }
+    }
+
+    private fun updateProgress(progress: RouteProgress) {
+        latestProgress = progress
+        val leg = progress.currentLegProgress
+        val step = leg?.currentStepProgress
+        legIndex = leg?.legIndex ?: 0
+        stepIndex = step?.stepIndex ?: 0
+        val upcoming = leg?.upcomingStep
+        val maneuver = upcoming?.maneuver()
+        val offRoute = progress.currentState == RouteProgressState.OFF_ROUTE
+        val instruction = if (offRoute) "Recalculating route…" else {
+            maneuver?.instruction()?.takeIf { it.isNotBlank() } ?: "Continue to your destination"
+        }
+        // The banner names the road after the turn, like the Mapbox and Foodora banners.
+        val banner = progress.bannerInstructions?.primary()
+        val sign = if (offRoute) TurnSign() else TurnSign(
+            type = banner?.type() ?: maneuver?.type(),
+            modifier = banner?.modifier() ?: maneuver?.modifier(),
+            degrees = banner?.degrees(),
+            leftHandTraffic = upcoming?.drivingSide() == "left"
+        )
+        val road = if (offRoute) instruction else banner?.text()?.takeIf { it.isNotBlank() }
+            ?: upcoming?.name()?.takeIf { it.isNotBlank() } ?: instruction
+        // Show the maneuver after next when it follows closely, so two quick turns are not a surprise.
+        val then = leg?.routeLeg?.steps()?.getOrNull(stepIndex + 2)
+        val thenManeuver = then?.maneuver()
+        val showThen = !offRoute && upcoming != null && thenManeuver != null && upcoming.distance() <= 150.0
+        guidance = RiderGuidance(
+            instruction = instruction,
+            road = road,
+            sign = sign,
+            thenSign = if (showThen) TurnSign(thenManeuver?.type(), thenManeuver?.modifier(),
+                null, then?.drivingSide() == "left") else null,
+            thenRoad = when {
+                !showThen -> ""
+                thenManeuver?.type() == "arrive" -> destination?.streetAddress.orEmpty().ifBlank { "Destination" }
+                else -> then?.name()?.takeIf { it.isNotBlank() } ?: thenManeuver?.instruction().orEmpty()
+            },
+            turnDistance = if (offRoute) "" else step?.let { formatDistance(it.distanceRemaining.toDouble()) }.orEmpty(),
+            remaining = "${formatDistance(progress.distanceRemaining.toDouble())} · ${minutes(progress.durationRemaining)} min left",
+            eta = "Arrival ${SimpleDateFormat("HH:mm", Locale.UK).format(Date(System.currentTimeMillis() + (progress.durationRemaining * 1000).toLong()))}"
+        )
+        status = if (progress.stale) "Waiting for a reliable GPS update…" else when (progress.currentState) {
+            RouteProgressState.INITIALIZED -> "Acquiring navigation position…"
+            RouteProgressState.TRACKING -> "Navigating"
+            RouteProgressState.OFF_ROUTE -> "Recalculating route…"
+            RouteProgressState.UNCERTAIN -> "Checking your position…"
+            RouteProgressState.COMPLETE -> "Arrived"
+            else -> "Navigating"
+        }
+        if (progress.currentState == RouteProgressState.COMPLETE && !arrivalQueued) {
+            arrivalQueued = true
+            scope.launch {
+                yield()
+                if (active && !closed) stop(arrived = true)
+            }
+        }
+    }
+
+    fun stop(arrived: Boolean = false) {
+        if (!active) return
+        active = false
+        following = false
+        latestProgress = null
+        voice.stop()
+        if (arrived && voiceEnabled) voice.speak("You have arrived at ${destination?.streetAddress.orEmpty()}.")
+        navigation.stopTripSession()
+        navigation.setNavigationRoutes(emptyList())
+        status = if (arrived) "You have arrived." else "Navigation stopped."
+        cameraCommand++
+    }
+    fun toggleVoice() {
+        voiceEnabled = !voiceEnabled
+        if (!voiceEnabled) voice.stop() else if (active) repeatInstruction()
+    }
+    fun repeatInstruction() {
+        if (active && voiceEnabled) {
+            val distance = guidance.turnDistance.takeIf { it.isNotBlank() }?.let { "In $it" }
+            voice.speak(listOfNotNull(distance, guidance.instruction).joinToString(", "))
+        }
+    }
+    fun recenter() {
+        following = active
+        wantOverview = false
+        cameraCommand++
+    }
+    fun overview() {
+        following = false
+        wantOverview = true
+        cameraCommand++
+    }
+    fun userMovedMap() {
+        if (active && following) following = false
+    }
+    fun clearRoute() {
+        if (active) stop()
+        dismissSearch()
+        invalidatePreview()
+        status = "Enter a destination, then find cycling routes."
+        guidance = RiderGuidance()
+    }
+
+    override fun onCleared() {
+        closed = true
+        active = false
+        searchSerial++
+        routeSerial++
+        requestId?.let { navigation.cancelRouteRequest(it) }
+        scope.cancel()
+        navigation.unregisterLocationObserver(locationObserver)
+        navigation.unregisterRouteProgressObserver(progressObserver)
+        navigation.unregisterRoutesObserver(routesObserver)
+        navigation.unregisterVoiceInstructionsObserver(voiceObserver)
+        navigation.stopTripSession()
+        MapboxNavigationProvider.destroy()
+        voice.close()
+        super.onCleared()
+    }
+}
+
+fun formatDistance(meters: Double): String {
+    if (!meters.isFinite()) return "—"
+    val value = meters.coerceAtLeast(0.0)
+    return if (value < 1000) "${value.roundToInt()} m" else String.format(Locale.UK, "%.1f km", value / 1000)
+}
+fun minutes(seconds: Double): Int = if (seconds.isFinite()) ceil(seconds.coerceAtLeast(0.0) / 60).toInt().coerceAtLeast(1) else 0
+fun routeSummary(route: NavigationRoute): String = "${formatDistance(route.directionsRoute.distance())} · ${minutes(route.directionsRoute.duration())} min"
+fun distanceBetween(a: Point, b: Point): Double {
+    val distance = FloatArray(1)
+    AndroidLocation.distanceBetween(a.latitude(), a.longitude(), b.latitude(), b.longitude(), distance)
+    return distance[0].toDouble()
+}
