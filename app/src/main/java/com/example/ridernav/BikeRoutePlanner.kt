@@ -34,6 +34,8 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
             .apply { if (vias.isNotEmpty()) waypointIndicesList(listOf(0, vias.size + 1)) }
             .waypointNamesList(listOf(originName.take(150), destinationName.take(150)))
             .alternatives(vias.isEmpty())
+            // Never route onto a ferry.
+            .excludeList(listOf(DirectionsCriteria.EXCLUDE_FERRY))
             .geometries(DirectionsCriteria.GEOMETRY_POLYLINE6)
             .overview(DirectionsCriteria.OVERVIEW_FULL)
             .steps(true)

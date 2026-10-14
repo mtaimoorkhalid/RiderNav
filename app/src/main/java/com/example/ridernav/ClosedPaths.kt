@@ -11,8 +11,9 @@ import kotlin.math.sin
 /**
  * Paths the rider marked as closed (construction). Each tap on "Path closed ahead" is one
  * [Closure]: a short stretch of points. Routes passing within [CLEARANCE_METERS] of a closed
- * point are treated as blocked. Closures expire after [LIFETIME_MILLIS], can be reopened by
+ * point are treated as blocked. Closures expire at the end of the day, can be reopened by
  * hand, and reopen themselves when the rider actually rides through them.
+ * Construction changes daily, so a closure only lasts until midnight of the day it was marked.
  */
 class ClosedPaths(initial: List<Closure> = emptyList()) {
     data class Closure(
@@ -35,7 +36,7 @@ class ClosedPaths(initial: List<Closure> = emptyList()) {
 
     fun add(points: List<Point>, label: String, now: Long = System.currentTimeMillis()): Closure {
         val id = maxOf(now, (closures.maxOfOrNull { it.id } ?: 0L) + 1)
-        val closure = Closure(id, points, label, now, now + LIFETIME_MILLIS)
+        val closure = Closure(id, points, label, now, endOfDay(now))
         closures = (list(now) + closure).takeLast(MAX_CLOSURES)
         return closure
     }
@@ -97,8 +98,17 @@ class ClosedPaths(initial: List<Closure> = emptyList()) {
         /** Closed spots this close to where the rider is don't count: riding away from them is fine. */
         const val START_IGNORE_METERS = 25.0
         const val RIDDEN_METERS = 8.0
-        const val LIFETIME_MILLIS = 7L * 24 * 60 * 60 * 1000
         private const val MAX_CLOSURES = 30
+
+        /** Midnight at the end of the day [now] falls on, in the phone's time zone. */
+        fun endOfDay(now: Long): Long = java.util.Calendar.getInstance().apply {
+            timeInMillis = now
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+            add(java.util.Calendar.DAY_OF_YEAR, 1)
+        }.timeInMillis
 
         fun fromJson(json: String?): ClosedPaths = ClosedPaths(runCatching {
             val array = JSONArray(json ?: return ClosedPaths())
@@ -109,14 +119,16 @@ class ClosedPaths(initial: List<Closure> = emptyList()) {
                 if (pointList == null) {
                     // Older format: one point per entry.
                     Closure(until + i, listOf(Point.fromLngLat(item.getDouble("lon"), item.getDouble("lat"))),
-                        "Closed path", until - LIFETIME_MILLIS, until)
+                        "Closed path", until, until)
                 } else {
                     val points = (0 until pointList.length()).map { p ->
                         val xy = pointList.getJSONArray(p)
                         Point.fromLngLat(xy.getDouble(0), xy.getDouble(1))
                     }
+                    val created = item.optLong("created", until)
+                    // Closures saved when they lasted a week are cut back to their own day.
                     Closure(item.getLong("id"), points, item.optString("label", "Closed path"),
-                        item.optLong("created", until - LIFETIME_MILLIS), until)
+                        created, minOf(until, endOfDay(created)))
                 }
             }
         }.getOrDefault(emptyList()))

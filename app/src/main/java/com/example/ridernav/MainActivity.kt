@@ -144,6 +144,7 @@ import com.mapbox.navigation.ui.maps.route.arrow.api.MapboxRouteArrowView
 import com.mapbox.navigation.ui.maps.route.arrow.model.RouteArrowOptions
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -205,16 +206,27 @@ class MainActivity : ComponentActivity() {
     /** A closed path the rider tapped on the map, waiting for "open again?". */
     private var tappedClosure by mutableStateOf<ClosedPaths.Closure?>(null)
     private val mapClickListener = OnMapClickListener { point ->
-        if (!styleReady || model.closedList.isEmpty()) return@OnMapClickListener false
+        if (!styleReady) return@OnMapClickListener false
         val pixel = map.mapboxMap.pixelForCoordinate(point)
         val reach = 14.0 * resources.displayMetrics.density
+        // A tap on a red closed path asks to reopen it; a tap on a faded route switches to it.
         map.mapboxMap.queryRenderedFeatures(
             RenderedQueryGeometry(ScreenBox(ScreenCoordinate(pixel.x - reach, pixel.y - reach),
                 ScreenCoordinate(pixel.x + reach, pixel.y + reach))),
-            RenderedQueryOptions(listOf(CLOSURES_LAYER), null)
+            RenderedQueryOptions(listOf(CLOSURES_LAYER, ROUTE_LABELS_LAYER), null)
         ) { result ->
-            val id = result.value?.firstOrNull()?.queriedFeature?.feature?.getNumberProperty("id")?.toLong()
-            tappedClosure = model.closedList.firstOrNull { it.id == id }
+            val features = result.value.orEmpty().map { it.queriedFeature.feature }
+            val closureId = features.firstNotNullOfOrNull { it.getNumberProperty("id")?.toLong() }
+            val labelRoute = features.firstNotNullOfOrNull { it.getStringProperty("routeId") }
+            tappedClosure = model.closedList.firstOrNull { it.id == closureId }
+            when {
+                tappedClosure != null -> {}
+                labelRoute != null -> model.switchToRoute(labelRoute)
+                model.routes.size > 1 -> routeLineApi.findClosestRoute(point, map.mapboxMap,
+                    (18 * resources.displayMetrics.density)) { closest ->
+                    closest.value?.navigationRoute?.let { model.switchToRoute(it.id) }
+                }
+            }
         }
         false
     }
@@ -367,6 +379,10 @@ class MainActivity : ComponentActivity() {
         val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_PATH_CLOSED") {
             model.reportPathClosed()
+            return
+        }
+        if (debuggable && intent?.action == "com.example.ridernav.DEBUG_OVERVIEW") {
+            model.overview()
             return
         }
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_REOPEN_ALL") {
@@ -528,6 +544,20 @@ class MainActivity : ComponentActivity() {
                     .build())
                 .routeLineBelowLayerId(labels ?: "rider-house-numbers")
                 .build())
+            // Time and distance labels on each route, like Google Maps. Tap one to take that route.
+            loadedStyle.addSource(geoJsonSource(ROUTE_LABELS_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            loadedStyle.addLayer(symbolLayer(ROUTE_LABELS_LAYER, ROUTE_LABELS_SOURCE) {
+                textField(Expression.get("label"))
+                textSize(14.0)
+                textMaxWidth(30.0)
+                textColor(Expression.get("color"))
+                textHaloColor(if (night) "#1B232C" else "#FFFFFF")
+                textHaloWidth(2.5)
+                textAllowOverlap(true)
+                textIgnorePlacement(true)
+            })
             @Suppress("DEPRECATION")
             val arrowOptions = RouteArrowOptions.Builder(this)
                 .withAboveLayerId(RouteLayerConstants.TOP_LEVEL_ROUTE_LINE_LAYER_ID)
@@ -749,6 +779,54 @@ class MainActivity : ComponentActivity() {
                 map.mapboxMap.style?.let { routeLineView?.renderRouteDrawData(it, result) }
             }
         }
+        drawRouteLabels()
+    }
+
+    /**
+     * Puts a label where each route runs on its own. While riding, alternatives show how they
+     * compare ("+3 min"); before a ride every route shows its full time and distance.
+     */
+    private fun drawRouteLabels() {
+        val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(ROUTE_LABELS_SOURCE) ?: return
+        val main = model.chosenRoute
+        val routes = model.routes
+        if (main == null || routes.size < 2) {
+            source.featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            return
+        }
+        val lines = routes.associateWith { route ->
+            route.directionsRoute.geometry()?.let {
+                runCatching { LineString.fromPolyline(it, 6).coordinates() }.getOrNull()
+            }.orEmpty()
+        }
+        val features = routes.mapNotNull { route ->
+            if (model.active && route == main) return@mapNotNull null
+            val others = routes.filter { it != route }.mapNotNull { lines[it] }
+            val own = lines[route].orEmpty().filter { p -> others.all { RouteGeometry.distanceToLine(p, it) > 40.0 } }
+            val spot = own.getOrNull(own.size / 2) ?: return@mapNotNull null
+            val text = if (model.active) {
+                val minutes = ((route.directionsRoute.duration() - main.directionsRoute.duration()) / 60).roundToInt()
+                val meters = route.directionsRoute.distance() - main.directionsRoute.distance()
+                val time = when {
+                    minutes > 0 -> "+$minutes min"
+                    minutes < 0 -> "${-minutes} min faster"
+                    else -> "Same time"
+                }
+                // Plain words: the map font has no minus sign, and words read faster on a bike.
+                val length = when {
+                    kotlin.math.abs(meters) < 50 -> null
+                    meters > 0 -> "${formatDistance(meters)} longer"
+                    else -> "${formatDistance(-meters)} shorter"
+                }
+                listOfNotNull(time, length).joinToString(", ")
+            } else routeSummary(route)
+            Feature.fromGeometry(spot).apply {
+                addStringProperty("label", text)
+                addStringProperty("routeId", route.id)
+                addStringProperty("color", if (route == main) "#1676EA" else "#5B6B7A")
+            }
+        }
+        source.featureCollection(FeatureCollection.fromFeatures(features))
     }
     private fun drawMarkers() {
         markers?.deleteAll()
@@ -1182,8 +1260,8 @@ class MainActivity : ComponentActivity() {
                 text = {
                     Column {
                         Text(closure.label, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("Marked ${timeAgo(closure.createdAt)}. RiderNav routes around it until " +
-                            "${daysLeft(closure.expiresAt)}.", color = Muted, modifier = Modifier.padding(top = 4.dp))
+                        Text("Marked ${timeAgo(closure.createdAt)}. RiderNav routes around it for the rest of today.",
+                            color = Muted, modifier = Modifier.padding(top = 4.dp))
                         Text("Is it open again?", Modifier.padding(top = 10.dp))
                     }
                 },
@@ -1314,7 +1392,7 @@ class MainActivity : ComponentActivity() {
                             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                                 Text(closure.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("Marked ${timeAgo(closure.createdAt)} \u00b7 avoided until ${daysLeft(closure.expiresAt)}",
+                                Text("Marked ${timeAgo(closure.createdAt)} \u00b7 avoided until midnight",
                                     fontSize = 12.sp, color = Muted)
                             }
                             TextButton(onClick = { model.reopenClosure(closure.id) }) { Text("It's open", color = Blue) }
@@ -1718,10 +1796,6 @@ private fun timeAgo(millis: Long): String {
     }
 }
 
-/** The weekday and date a closure expires, like "Wed 21 Oct". */
-private fun daysLeft(expiresAt: Long): String =
-    java.text.SimpleDateFormat("EEE d MMM", Locale.UK).format(java.util.Date(expiresAt))
-
 /** Route line width by zoom: at 10, 14, 17 and 20. */
 private fun lineWidth(z10: Double, z14: Double, z17: Double, z20: Double): Expression = Expression.interpolate {
     exponential { literal(1.5) }
@@ -1762,6 +1836,8 @@ private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
 private const val CLOSURES_LAYER = "rider-closures"
+private const val ROUTE_LABELS_SOURCE = "rider-route-labels-source"
+private const val ROUTE_LABELS_LAYER = "rider-route-labels"
 private val Muted = Color(0xFF6B7783)
 private val FieldGrey = Color(0xFFF1F4F7)
 private val StartGreen = Color(0xFF237A4A)

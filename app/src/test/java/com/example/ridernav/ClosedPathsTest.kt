@@ -44,10 +44,14 @@ class ClosedPathsTest {
         assertFalse(closed.blocks(line))
     }
 
-    @Test fun closuresExpire() {
+    @Test fun closuresLastUntilMidnight() {
+        val noon = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.OCTOBER, 14, 12, 0, 0)
+        }.timeInMillis
         val closed = ClosedPaths()
-        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan", now = 0L)
-        assertEquals(0, closed.active(now = ClosedPaths.LIFETIME_MILLIS + 1).size)
+        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan", now = noon)
+        assertEquals(1, closed.active(now = noon + 11 * 60 * 60 * 1000L).size)   // 23:00 the same day
+        assertEquals(0, closed.active(now = noon + 12 * 60 * 60 * 1000L + 1).size) // just after midnight
     }
 
     @Test fun savedAndRestored() {

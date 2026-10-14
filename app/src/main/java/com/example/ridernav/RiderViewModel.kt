@@ -138,7 +138,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
     var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
         private set
-    /** Paths the rider marked closed (each expires after a week unless reopened earlier). */
+    /** Paths the rider marked closed today (each expires at midnight unless reopened earlier). */
     var closedList by mutableStateOf(closures.list())
         private set
     val closedCount: Int get() = closedList.size
@@ -697,6 +697,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (!active) emptyList() else runCatching { navigation.getAlternativeMetadataFor(ordered) }.getOrDefault(emptyList())
 
     /** Ride an alternative instead of the current route. */
+    /** The rider tapped a faded route on the map. */
+    fun switchToRoute(routeId: String) {
+        val index = routes.indexOfFirst { it.id == routeId }
+        if (index >= 0 && routes[index] != chosenRoute) switchRoute(index)
+    }
+
     fun switchRoute(index: Int) {
         val pick = routes.getOrNull(index) ?: return
         if (active) navigation.setNavigationRoutes(listOf(pick) + routes.filter { it != pick })
