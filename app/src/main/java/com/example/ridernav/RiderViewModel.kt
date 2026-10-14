@@ -67,7 +67,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         MapboxNavigationProvider.create(NavigationOptions.Builder(application).build())
     }
     private val planner = BikeRoutePlanner(navigation)
-    private val addresses = AddressSearch(token)
+    private val addresses = AddressSearch(token, application)
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
     private val offline = OfflineMaps(navigation) { offlineState = it }
@@ -104,6 +104,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     var searching by mutableStateOf(false)
         private set
     var searchError by mutableStateOf("")
+        private set
+    /** The suggestions shown came from the offline map data, not the internet. */
+    var searchOffline by mutableStateOf(false)
         private set
     var routing by mutableStateOf(false)
         private set
@@ -402,6 +405,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 val matches = addresses.search(query, currentPoint)
                 if (serial == searchSerial && !closed) {
                     searchResults = matches
+                    searchOffline = addresses.lastResultsOffline
                     if (matches.isEmpty()) searchError = "No address found. Try adding the house number."
                 }
             } catch (cancelled: CancellationException) {

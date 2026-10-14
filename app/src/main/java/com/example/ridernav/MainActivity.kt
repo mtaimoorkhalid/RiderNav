@@ -740,7 +740,7 @@ class MainActivity : ComponentActivity() {
         val points = routeGeometry
         val progress = model.latestProgress ?: return null
         if (points.size < 2 || progress.currentState == RouteProgressState.OFF_ROUTE) return null
-        var remaining = 40.0
+        var remaining = 20.0
         var previous = from
         for (i in (progress.currentRouteGeometryIndex + 1).coerceAtLeast(1) until points.size) {
             val next = points[i]
@@ -1191,8 +1191,13 @@ class MainActivity : ComponentActivity() {
                     OfflineState.NotDownloaded ->
                         "Keeps the map and rerouting working in tunnels and weak signal. Downloads on Wi-Fi."
                     is OfflineState.Downloading -> "Downloading… ${state.percent}% · waits for Wi-Fi"
-                    is OfflineState.Ready -> if (state.complete) "Saved on this phone · ${state.megabytes} MB"
-                        else "Partly saved · ${state.megabytes} MB"
+                    is OfflineState.Ready -> when {
+                        !state.searchIncluded ->
+                            "Saved · ${state.megabytes} MB. Tap Update to also search addresses without internet."
+                        state.complete ->
+                            "Saved on this phone · ${state.megabytes} MB · map, rerouting and address search"
+                        else -> "Partly saved · ${state.megabytes} MB"
+                    }
                     is OfflineState.Failed -> "Download stopped: ${state.message}"
                 }, fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
                 if (state is OfflineState.Downloading) LinearProgressIndicator(
@@ -1296,6 +1301,10 @@ class MainActivity : ComponentActivity() {
                         if (model.searchField == field) {
                             if (model.searchError.isNotBlank()) Text(model.searchError,
                                 Modifier.padding(12.dp), color = Muted)
+                            if (model.searchOffline && model.searchResults.isNotEmpty()) Text(
+                                "No internet · results from the offline map",
+                                Modifier.padding(start = 4.dp, top = 4.dp),
+                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
                             model.searchResults.forEach { address ->
                                 Suggestion(Control.PIN, address.streetAddress, address.locality) {
                                     model.chooseAddress(field, address)

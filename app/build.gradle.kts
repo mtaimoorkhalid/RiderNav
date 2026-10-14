@@ -59,6 +59,8 @@ dependencies {
     implementation("com.mapbox.navigationcore:ui-maps-ndk27:3.32.1")
     implementation("com.mapbox.navigationcore:tripdata-ndk27:3.32.1")
     implementation("com.mapbox.navigationcore:voice-ndk27:3.32.1")
+    // Offline address search for the downloaded Stockholm area
+    implementation("com.mapbox.search:offline-ndk27:2.32.1")
 
     // Android and Compose
     implementation(libs.androidx.core.ktx)

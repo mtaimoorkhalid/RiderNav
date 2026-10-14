@@ -1,11 +1,15 @@
 package com.example.ridernav
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import com.mapbox.geojson.Point
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -58,8 +62,34 @@ data class RiderAddress(
 
 enum class AddressField { FROM, TO }
 
-class AddressSearch(private val token: String) {
-    suspend fun search(query: String, near: Point?): List<RiderAddress> =
+class AddressSearch(private val token: String, context: Context) {
+    private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+    private val offline = OfflineAddressSearch()
+    /** Whether the latest results came from the phone's offline data instead of the internet. */
+    @Volatile var lastResultsOffline = false
+        private set
+
+    private fun online(): Boolean = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
+        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+    /** Searches online, and on the phone when there is no internet. */
+    suspend fun search(query: String, near: Point?): List<RiderAddress> {
+        if (online()) {
+            try {
+                return searchOnline(query, near).also { lastResultsOffline = false }
+            } catch (error: IOException) {
+                // Connection dropped: fall through to offline search.
+            }
+        }
+        return try {
+            offline.search(query.trim(), near).also { lastResultsOffline = true }
+        } catch (error: Exception) {
+            throw IllegalStateException("No internet. To search without it, download the offline map " +
+                "under ⋯ while on Wi-Fi.")
+        }
+    }
+
+    private suspend fun searchOnline(query: String, near: Point?): List<RiderAddress> =
         withContext(Dispatchers.IO) {
             require(query.trim().length >= 3) { "Enter a street and house number." }
             require(query.length <= 256 && !query.contains(';')) {
@@ -81,7 +111,18 @@ class AddressSearch(private val token: String) {
         }
 
     /** The street address at a point, used when another app shares only coordinates. */
-    suspend fun reverse(point: Point): RiderAddress? =
+    suspend fun reverse(point: Point): RiderAddress? {
+        if (online()) {
+            try {
+                return reverseOnline(point)
+            } catch (error: IOException) {
+                // Connection dropped: fall through to offline lookup.
+            }
+        }
+        return runCatching { offline.reverse(point) }.getOrNull()
+    }
+
+    private suspend fun reverseOnline(point: Point): RiderAddress? =
         withContext(Dispatchers.IO) {
             val uri = Uri.parse("https://api.mapbox.com/search/geocode/v6/reverse")
                 .buildUpon()
@@ -118,8 +159,8 @@ class AddressSearch(private val token: String) {
     private fun request(url: String): JSONObject {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
-            connection.connectTimeout = 15000
-            connection.readTimeout = 15000
+            connection.connectTimeout = 8000
+            connection.readTimeout = 10000
             connection.requestMethod = "GET"
             val code = connection.responseCode
             if (code !in 200..299) {
