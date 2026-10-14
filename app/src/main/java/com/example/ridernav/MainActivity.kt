@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -1049,14 +1050,19 @@ class MainActivity : ComponentActivity() {
                 if (model.wantOverview) fitRoute() else centerHere()
             }
         }
-        LaunchedEffect(topHeight, bottomHeight, styleReady, screenVisible) {
+        val landscapeScreen = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+        LaunchedEffect(topHeight, bottomHeight, styleReady, screenVisible, landscapeScreen) {
             topOverlayPixels = topHeight
             bottomOverlayPixels = bottomHeight
             if (styleReady && screenVisible) {
                 val gap = with(density) { 8.dp.toPx() }
                 map.logo.updateSettings { marginBottom = bottomHeight + gap }
                 map.attribution.updateSettings { marginBottom = bottomHeight + gap }
-                map.compass.updateSettings { marginTop = topHeight + gap }
+                map.compass.updateSettings {
+                    marginTop = topHeight + gap
+                    // In landscape the map buttons run down the right edge; keep the compass clear of them.
+                    marginRight = with(density) { (if (landscapeScreen) 62.dp else 4.dp).toPx() }
+                }
                 if (model.active && model.following) centerHere()
                 else if (!model.active && model.chosenRoute != null) fitRoute()
             }
@@ -1188,6 +1194,11 @@ class MainActivity : ComponentActivity() {
                                     shape = RoundedCornerShape(18.dp), contentPadding = PaddingValues(horizontal = 16.dp)) {
                                     Text("Stop", fontWeight = FontWeight.Bold)
                                 }
+                                else Surface(onClick = model::clearRoute, shape = CircleShape,
+                                    color = Color(0xFF29323B), contentColor = Color.White,
+                                    modifier = Modifier.size(40.dp).semantics { contentDescription = "Close trip" }) {
+                                    Box(contentAlignment = Alignment.Center) { ControlGlyph(Control.CLEAR, Color.White, 16.dp) }
+                                }
                             }
                         } else {
                             Text("Ready to ride", fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -1222,7 +1233,7 @@ class MainActivity : ComponentActivity() {
                             "Search and select the addresses, then find cycling routes.")
                         if (model.status !in routine) Text(model.status, fontSize = 12.sp,
                             color = Color(0xFFE2E8EE), modifier = Modifier.padding(top = 4.dp))
-                        if (!model.active && model.destination != null) {
+                        if (!model.active && model.destination != null && !model.arrived) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (model.canStart) Button(onClick = ::requestStart, modifier = Modifier.weight(1f),
                                     colors = ButtonDefaults.buttonColors(containerColor = Blue),
@@ -1422,7 +1433,7 @@ class MainActivity : ComponentActivity() {
             } else if (model.destination != null) {
                 OutlinedButton(onClick = { model.clearRoute(); close() }, modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(24.dp)) {
-                    Text("Clear route", color = EndRed, fontWeight = FontWeight.SemiBold)
+                    Text("Close trip", color = EndRed, fontWeight = FontWeight.SemiBold)
                 }
             }
             // Only show voice problems, such as a missing English voice.

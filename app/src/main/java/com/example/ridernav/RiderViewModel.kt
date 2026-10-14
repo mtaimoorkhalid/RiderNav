@@ -159,6 +159,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** A practice ride: the route is ridden by simulated GPS, to test the app at home. */
     var practicing by mutableStateOf(false)
         private set
+    /** The ride reached its destination; the bottom bar only offers closing the trip. */
+    var arrived by mutableStateOf(false)
+        private set
     var practiceSpeed by mutableStateOf(1.0)
         private set
     var voiceStatus by mutableStateOf("Preparing voice…")
@@ -485,6 +488,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun invalidatePreview() {
+        arrived = false
         latestProgress = null
         routeSerial++
         requestId?.let { navigation.cancelRouteRequest(it) }
@@ -758,6 +762,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (closed || active || (!practice && !hasLocationPermission())) return
         val route = chosenRoute ?: return
         arrivalQueued = false
+        arrived = false
         lastSpokenKey = ""
         latestProgress = null
         matcher = null
@@ -866,6 +871,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.stopTripSession()
         navigation.setNavigationRoutes(emptyList())
         status = if (arrived) "You have arrived." else "Navigation stopped."
+        this.arrived = arrived
         cameraCommand++
         // A queued delivery is planned as soon as this one arrives.
         if (arrived) nextDestination?.let { next ->
@@ -925,15 +931,25 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         autoFollowMeters = meters
         prefs.edit().putInt("autoFollowMeters", meters).apply()
     }
+    /** Closes the trip completely: route, destination and queued stop, back to "Ready to ride". */
     fun clearRoute() {
         if (active) stop()
+        arrived = false
         dismissSearch()
         invalidatePreview()
         autoRoutePending = false
         autoStartPending = false
         nextDestination = null
-        status = "Enter a destination, then find cycling routes."
+        destination = null
+        toQuery = ""
+        fromGps = true
+        fromQuery = ""
+        fromAddress = null
         guidance = RiderGuidance()
+        status = "Enter a destination address, including the house number."
+        // Back to following the rider's own position.
+        wantOverview = false
+        cameraCommand++
     }
 
     override fun onCleared() {
