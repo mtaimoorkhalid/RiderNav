@@ -74,6 +74,8 @@ dependencies {
 
     // Tests and previews
     testImplementation(libs.junit)
+    // Real org.json for unit tests (Android's copy is a stub off-device)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

@@ -16,7 +16,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import com.mapbox.common.MapboxOptions
 import com.mapbox.common.location.Location
+import com.mapbox.geojson.LineString
 import com.mapbox.geojson.Point
+import com.mapbox.navigation.core.routealternatives.AlternativeRouteMetadata
 import com.mapbox.navigation.base.options.NavigationOptions
 import com.mapbox.navigation.base.route.NavigationRoute
 import com.mapbox.navigation.base.trip.model.RouteProgress
@@ -35,6 +37,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,6 +83,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private var smoothedSpeed = 0.0
     /** Where the rider was when they last touched the map; distance from here triggers auto-follow. */
     private var freeLookAnchor: Point? = null
+    private val closures = ClosedPaths.fromJson(prefs.getString("closedPaths", null))
+    private var lastAvoidAt = 0L
     private var searchJob: Job? = null
     private var searchSerial = 0L
     private var routeSerial = 0L
@@ -130,6 +137,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
     var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
+        private set
+    /** How many closed-path spots the rider has marked (they expire after a week). */
+    var closedCount by mutableStateOf(closures.count)
+        private set
+    /** Looking for a way around a closed path. */
+    var avoiding by mutableStateOf(false)
         private set
     var offlineState by mutableStateOf<OfflineState>(OfflineState.Checking)
         private set
@@ -222,6 +235,10 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             selectedIndex = 0
             routeRevision++
             lastSpokenKey = ""
+            val now = System.currentTimeMillis()
+            if (!avoiding && now - lastAvoidAt > 20_000 && blocked(update.navigationRoutes.first())) {
+                avoidClosures(announce = false)
+            }
         }
     }
     private val voiceObserver = VoiceInstructionsObserver { instructions ->
@@ -509,12 +526,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             onReady = { result ->
                 if (serial == routeSerial && !closed) {
                     requestId = null
-                    routing = false
-                    routes = result.sortedBy { it.directionsRoute.distance() }
-                    selectedIndex = 0
-                    routeRevision++
-                    status = "Choose a route, then tap Start navigation."
-                    if (startWhenReady) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
+                    scope.launch { useRoutes(serial, origin, target, result, startWhenReady) }
                 }
             },
             onError = { message ->
@@ -532,6 +544,114 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         )
+    }
+
+    /**
+     * Mapbox lists the best route first. Routes through a marked closure are dropped, and if
+     * all of them pass one, a detour is searched. Planning from GPS starts the ride right away.
+     */
+    private suspend fun useRoutes(serial: Long, origin: Point, target: RiderAddress,
+                                  found: List<NavigationRoute>, startWhenReady: Boolean) {
+        var usable = found.filter { !blocked(it) }
+        if (usable.isEmpty()) {
+            status = "Finding a way around a closed path\u2026"
+            usable = runCatching { detour(origin, target, found.first()) }.getOrDefault(emptyList())
+        }
+        if (serial != routeSerial || closed) return
+        routing = false
+        routes = usable.ifEmpty { found }
+        selectedIndex = 0
+        routeRevision++
+        status = if (usable.isEmpty()) "This route passes a path you marked closed."
+            else "Choose a route, then tap Start navigation."
+        if (startWhenReady || fromGps) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
+    }
+
+    private fun routeLine(route: NavigationRoute): List<Point> = route.directionsRoute.geometry()?.let {
+        runCatching { LineString.fromPolyline(it, 6).coordinates() }.getOrNull()
+    }.orEmpty()
+
+    private fun blocked(route: NavigationRoute): Boolean = closures.blocks(routeLine(route))
+
+    /** Tries routes forced through points to the left and right of the closure; keeps the fastest clear one. */
+    private suspend fun detour(origin: Point, target: RiderAddress, through: NavigationRoute): List<NavigationRoute> {
+        val line = routeLine(through)
+        val hit = closures.firstHit(line) ?: return listOf(through)
+        val heading = RouteGeometry.bearingNear(hit, line)
+        val vias = listOf(120.0, 250.0, 450.0).flatMap { meters ->
+            listOf(-90.0, 90.0).map { side -> RouteGeometry.offset(hit, heading + side, meters) }
+        }
+        val found = coroutineScope {
+            vias.map { via ->
+                async { runCatching { planner.routes(origin, target.point, target.streetAddress, via) }.getOrDefault(emptyList()) }
+            }.awaitAll()
+        }.flatten().filter { !blocked(it) }
+        return found.sortedBy { it.directionsRoute.duration() }.take(1)
+    }
+
+    /** "Path closed ahead": marks the next stretch of the route as closed and finds a way around it. */
+    fun reportPathClosed() {
+        if (!active || avoiding) return
+        val progress = latestProgress ?: return
+        val here = currentPoint ?: return
+        val route = chosenRoute ?: return
+        val ahead = RouteGeometry.pointsAhead(routeLine(route), progress.currentRouteGeometryIndex, here,
+            from = 20.0, to = 80.0, step = 10.0)
+        if (ahead.isEmpty()) {
+            status = "Nothing ahead on the route to mark as closed."
+            return
+        }
+        closures.add(ahead)
+        saveClosures()
+        avoidClosures(announce = true)
+    }
+
+    private fun avoidClosures(announce: Boolean) {
+        val here = currentPoint ?: return
+        val target = destination ?: return
+        avoiding = true
+        lastAvoidAt = System.currentTimeMillis()
+        status = "Finding a way around the closed path\u2026"
+        if (announce && voiceEnabled) voice.speak("Finding a way around.")
+        scope.launch {
+            try {
+                val direct = planner.routes(here, target.point, target.streetAddress)
+                val clear = direct.filter { !blocked(it) }
+                val result = clear.ifEmpty { detour(here, target, direct.first()) }
+                if (!active || closed) return@launch
+                if (result.isNotEmpty()) {
+                    navigation.setNavigationRoutes(result)
+                    status = "New route around the closed path."
+                    if (voiceEnabled) voice.speak("New route found.")
+                } else status = "No way around found nearby. Keep riding and tap again if needed."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status = error.message ?: "Couldn't find a new route."
+            } finally {
+                avoiding = false
+            }
+        }
+    }
+
+    private fun saveClosures() {
+        prefs.edit().putString("closedPaths", closures.toJson()).apply()
+        closedCount = closures.count
+    }
+    fun clearClosedPaths() {
+        closures.clear()
+        saveClosures()
+    }
+
+    /** Where each alternative leaves the main route, so only the part that differs is drawn. */
+    fun alternativeMetadata(ordered: List<NavigationRoute>): List<AlternativeRouteMetadata> =
+        if (!active) emptyList() else runCatching { navigation.getAlternativeMetadataFor(ordered) }.getOrDefault(emptyList())
+
+    /** Ride an alternative instead of the current route. */
+    fun switchRoute(index: Int) {
+        val pick = routes.getOrNull(index) ?: return
+        if (active) navigation.setNavigationRoutes(listOf(pick) + routes.filter { it != pick })
+        else selectRoute(index)
     }
 
     fun selectRoute(index: Int) {
@@ -565,6 +685,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         practiceOnStart = true
         openExternal(raw, startWhenReady = true)
     }
+    /** Rides start by themselves now; this swaps the current ride for a simulated one on the same route. */
+    fun practiceInstead() {
+        if (!active || practicing) return
+        stop()
+        startPractice()
+    }
     fun startPractice() {
         if (canStart) beginGuidance(practice = true)
     }
@@ -586,7 +712,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = "Starting navigation…"
         guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
         try {
-            navigation.setNavigationRoutes(listOf(route))
+            navigation.setNavigationRoutes(listOf(route) + routes.filter { it != route })
             if (practice) {
                 practicing = true
                 // The session starts a simulated trip and rides the route at bike speeds.

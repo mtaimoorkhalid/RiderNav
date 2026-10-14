@@ -8,8 +8,15 @@ import com.mapbox.navigation.base.route.NavigationRoute
 import com.mapbox.navigation.base.route.NavigationRouterCallback
 import com.mapbox.navigation.base.route.RouterFailure
 import com.mapbox.navigation.core.MapboxNavigation
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class BikeRoutePlanner(private val navigation: MapboxNavigation) {
+    /**
+     * Requests cycling routes. A [via] point makes the route pass there without stopping,
+     * which is how detours around closed paths are found.
+     */
     fun requestRoutes(
         origin: Point,
         destination: Point,
@@ -17,14 +24,16 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
         destinationName: String,
         onReady: (List<NavigationRoute>) -> Unit,
         onError: (String) -> Unit,
-        onCancelled: () -> Unit = {}
+        onCancelled: () -> Unit = {},
+        via: Point? = null
     ): Long {
         val options = RouteOptions.builder()
             .applyDefaultNavigationOptions(DirectionsCriteria.PROFILE_CYCLING)
             .profile(DirectionsCriteria.PROFILE_CYCLING)
-            .coordinatesList(listOf(origin, destination))
+            .coordinatesList(listOfNotNull(origin, via, destination))
+            .apply { if (via != null) waypointIndicesList(listOf(0, 2)) }
             .waypointNamesList(listOf(originName.take(150), destinationName.take(150)))
-            .alternatives(true)
+            .alternatives(via == null)
             .geometries(DirectionsCriteria.GEOMETRY_POLYLINE6)
             .overview(DirectionsCriteria.OVERVIEW_FULL)
             .steps(true)
@@ -47,4 +56,15 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
             }
         })
     }
+
+    /** The same request as a suspend call, for trying several detours at once. */
+    suspend fun routes(origin: Point, destination: Point, destinationName: String, via: Point? = null): List<NavigationRoute> =
+        suspendCancellableCoroutine { continuation ->
+            val id = requestRoutes(origin, destination, "Current location", destinationName,
+                onReady = { if (continuation.isActive) continuation.resume(it) },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancelled = { if (continuation.isActive) continuation.resume(emptyList()) },
+                via = via)
+            continuation.invokeOnCancellation { navigation.cancelRouteRequest(id) }
+        }
 }

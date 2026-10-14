@@ -90,6 +90,12 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
 
+            <!-- Debug builds: lets a PC press "Path closed ahead" during a practice ride -->
+            <intent-filter>
+                <action android:name="com.example.ridernav.DEBUG_PATH_CLOSED" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
             <!-- "Share" an address or link to RiderNav -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

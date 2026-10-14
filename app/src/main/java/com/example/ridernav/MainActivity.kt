@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -24,6 +25,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +39,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -226,11 +231,17 @@ class MainActivity : ComponentActivity() {
         if (waitingToStart) {
             waitingToStart = false
             requestStart()
-        }
+        } else askForNotificationsOnce()
     }
+    private var startAfterNotificationPrompt = false
     private val notificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { model.start() }
+    ) {
+        if (startAfterNotificationPrompt) {
+            startAfterNotificationPrompt = false
+            model.start()
+        }
+    }
     private val speechInput = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -277,6 +288,7 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
             ))
         }
+        else askForNotificationsOnce()
         if (savedInstanceState == null) handleIncoming(intent)
     }
 
@@ -333,6 +345,11 @@ class MainActivity : ComponentActivity() {
 
     /** An address opened or shared from another app: "Open in maps", a map link or plain text. */
     private fun handleIncoming(intent: Intent?) {
+        val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        if (debuggable && intent?.action == "com.example.ridernav.DEBUG_PATH_CLOSED") {
+            model.reportPathClosed()
+            return
+        }
         if (intent?.action == ACTION_PASTE_AND_GO) {
             // Android only lets the app read the clipboard once its window has focus.
             pasteWhenFocused = true
@@ -345,7 +362,6 @@ class MainActivity : ComponentActivity() {
             else -> null
         }
         if (shared.isNullOrBlank()) return
-        val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         if (debuggable && intent?.getBooleanExtra("ridernav.practice", false) == true) model.practiceTo(shared)
         else model.openExternal(shared)
     }
@@ -446,6 +462,7 @@ class MainActivity : ComponentActivity() {
                 })
             })
             val routeBlue = android.graphics.Color.rgb(22, 118, 234)
+            val fadedRoute = android.graphics.Color.argb(110, 90, 140, 200)
             val routeColors = RouteLineColorResources.Builder()
                 .routeDefaultColor(routeBlue)
                 .routeLowCongestionColor(routeBlue)
@@ -456,6 +473,13 @@ class MainActivity : ComponentActivity() {
                 .routeCasingColor(android.graphics.Color.WHITE)
                 .routeLineTraveledColor(android.graphics.Color.TRANSPARENT)
                 .routeLineTraveledCasingColor(android.graphics.Color.TRANSPARENT)
+                .alternativeRouteDefaultColor(fadedRoute)
+                .alternativeRouteLowCongestionColor(fadedRoute)
+                .alternativeRouteModerateCongestionColor(fadedRoute)
+                .alternativeRouteHeavyCongestionColor(fadedRoute)
+                .alternativeRouteSevereCongestionColor(fadedRoute)
+                .alternativeRouteUnknownCongestionColor(fadedRoute)
+                .alternativeRouteCasingColor(android.graphics.Color.argb(110, 255, 255, 255))
                 .build()
             routeLineView = MapboxRouteLineView(MapboxRouteLineViewOptions.Builder(this)
                 .routeLineColorResources(routeColors)
@@ -587,8 +611,23 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && !notificationAsked &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notificationAsked = true
+            startAfterNotificationPrompt = true
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else model.start()
+    }
+    /** Rides start automatically now, so the guidance notification permission is asked up front. */
+    private fun askForNotificationsOnce() {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationAsked &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationAsked = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    private fun copyAddress(address: RiderAddress) {
+        getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText("Address", address.fullAddress))
+        // Android 13+ shows its own "Copied" confirmation.
+        if (Build.VERSION.SDK_INT < 33) toast("Address copied")
     }
     private fun dictate(field: AddressField) {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -657,8 +696,11 @@ class MainActivity : ComponentActivity() {
         val route = model.chosenRoute
         if (route == null) routeLineApi.clearRouteLine { result ->
             map.mapboxMap.style?.let { routeLineView?.renderClearRouteLineValue(it, result) }
-        } else routeLineApi.setNavigationRoutes(listOf(route)) { result ->
-            map.mapboxMap.style?.let { routeLineView?.renderRouteDrawData(it, result) }
+        } else {
+            val ordered = listOf(route) + model.routes.filter { it != route }
+            routeLineApi.setNavigationRoutes(ordered, model.alternativeMetadata(ordered)) { result ->
+                map.mapboxMap.style?.let { routeLineView?.renderRouteDrawData(it, result) }
+            }
         }
     }
     private fun drawMarkers() {
@@ -976,6 +1018,8 @@ class MainActivity : ComponentActivity() {
                     if (model.chosenRoute != null) MapControl("Show route overview", Control.OVERVIEW, model::overview)
                     if (landscape) MapControl(if (model.voiceEnabled) "Mute voice" else "Enable voice",
                         if (model.voiceEnabled) Control.SOUND else Control.MUTED, model::toggleVoice)
+                    if (landscape && model.active) MapControl("Path closed ahead", Control.CLOSED,
+                        model::reportPathClosed, color = if (model.avoiding) Muted else EndRed)
                     MapControl("More controls", Control.MORE, { more = true })
                     MapControl(if (model.active) "Follow my position" else "My location", Control.LOCATION,
                         model::recenter, highlighted = model.following)
@@ -983,6 +1027,10 @@ class MainActivity : ComponentActivity() {
                 if (!landscape) MapControl(if (model.voiceEnabled) "Mute voice" else "Enable voice",
                     if (model.voiceEnabled) Control.SOUND else Control.MUTED, model::toggleVoice,
                     modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = bottomDp + 38.dp))
+                // Construction: one tap marks the path ahead closed and finds a way around it.
+                if (!landscape && model.active) MapControl("Path closed ahead", Control.CLOSED, model::reportPathClosed,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = bottomDp + 90.dp),
+                    color = if (model.avoiding) Muted else EndRed)
                 Surface(modifier = cardWidth.align(Alignment.BottomStart)
                     .onSizeChanged { bottomHeight = it.height },
                     shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
@@ -992,8 +1040,12 @@ class MainActivity : ComponentActivity() {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f).padding(end = 10.dp)) {
                                     // Never truncate the destination street or house number.
-                                    Text(model.destination!!.streetAddress, fontSize = if (model.active) 16.sp else 18.sp,
-                                        lineHeight = 20.sp, fontWeight = FontWeight.Bold)
+                                    val shown = model.destination!!
+                                    Text(shown.streetAddress, fontSize = if (model.active) 16.sp else 18.sp,
+                                        lineHeight = 20.sp, fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.pointerInput(shown) {
+                                            detectTapGestures(onLongPress = { copyAddress(shown) })
+                                        })
                                     val summary = if (model.active) listOf(model.guidance.remaining,
                                         model.guidance.eta).filter { it.isNotBlank() }.joinToString(" · ")
                                     else model.chosenRoute?.let { routeSummary(it) }.orEmpty()
@@ -1015,7 +1067,9 @@ class MainActivity : ComponentActivity() {
                         }
                         model.nextDestination?.let { next ->
                             Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("Next: ${next.streetAddress}", Modifier.weight(1f), fontSize = 13.sp,
+                                Text("Next: ${next.streetAddress}", Modifier.weight(1f).pointerInput(next) {
+                                    detectTapGestures(onLongPress = { copyAddress(next) })
+                                }, fontSize = 13.sp,
                                     color = Color(0xFFCED6DE), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 TextButton(onClick = model::goToNext, contentPadding = PaddingValues(horizontal = 8.dp)) {
                                     Text("Go now", color = Color(0xFF8CC4FF), fontWeight = FontWeight.SemiBold)
@@ -1111,7 +1165,10 @@ class MainActivity : ComponentActivity() {
             }
             // Current turn, or where the route goes
             if (model.active || model.destination != null) {
-                Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
+                Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()
+                    .pointerInput(model.destination) {
+                        detectTapGestures(onLongPress = { model.destination?.let { copyAddress(it) } })
+                    }) {
                     Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (model.active) TurnIcon(model.guidance.sign, Ink, Modifier.size(30.dp))
                         else ControlGlyph(Control.PIN, EndRed, 24.dp)
@@ -1160,6 +1217,25 @@ class MainActivity : ComponentActivity() {
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
                 Control.REPEAT, Modifier.fillMaxWidth(), enabled = model.voiceEnabled) {
                 model.repeatInstruction(); close()
+            }
+            if (model.active) ControlTile("Path closed ahead",
+                if (model.avoiding) "Finding a way around…" else "Avoid the next stretch and reroute",
+                Control.CLOSED, Modifier.fillMaxWidth(), enabled = !model.avoiding) {
+                model.reportPathClosed(); close()
+            }
+            if (model.active && !model.practicing) ControlTile("Practice this route instead",
+                "Simulated GPS, to test at home", null, Modifier.fillMaxWidth()) { model.practiceInstead(); close() }
+            if (model.active && model.routes.size > 1) {
+                Text("Other routes", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
+                model.routes.forEachIndexed { index, route ->
+                    if (index != model.selectedIndex) ControlTile("Route ${index + 1}", routeSummary(route),
+                        Control.OVERVIEW, Modifier.fillMaxWidth()) { model.switchRoute(index); close() }
+                }
+            }
+            if (model.closedCount > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Closed paths marked: ${model.closedCount} spots, kept for 7 days",
+                    Modifier.weight(1f), fontSize = 12.sp, color = Muted)
+                TextButton(onClick = model::clearClosedPaths) { Text("Clear", color = EndRed) }
             }
             if (model.practicing) {
                 Text("Practice speed", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
@@ -1316,7 +1392,8 @@ class MainActivity : ComponentActivity() {
                                 Modifier.padding(start = 4.dp, top = 4.dp),
                                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
                             model.searchResults.forEach { address ->
-                                Suggestion(Control.PIN, address.streetAddress, address.locality) {
+                                Suggestion(Control.PIN, address.streetAddress, address.locality,
+                                    onLongClick = { copyAddress(address) }) {
                                     model.chooseAddress(field, address)
                                     next()
                                 }
@@ -1327,7 +1404,8 @@ class MainActivity : ComponentActivity() {
                         Text("Recent", Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
                             fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
                         model.recents.forEach { address ->
-                            Suggestion(Control.CLOCK, address.streetAddress, address.locality) {
+                            Suggestion(Control.CLOCK, address.streetAddress, address.locality,
+                                onLongClick = { copyAddress(address) }) {
                                 model.chooseAddress(field, address)
                                 next()
                             }
@@ -1422,9 +1500,11 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Suggestion(icon: Control, title: String, subtitle: String, tint: Color = Ink, onClick: () -> Unit) {
-        Surface(onClick = onClick, color = Color.Transparent, shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()) {
+    private fun Suggestion(icon: Control, title: String, subtitle: String, tint: Color = Ink,
+                           onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+        Surface(color = Color.Transparent, shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
             Row(Modifier.padding(horizontal = 4.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(40.dp).background(FieldGrey, CircleShape), contentAlignment = Alignment.Center) {
                     ControlGlyph(icon, tint, 20.dp)
@@ -1441,9 +1521,9 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun MapControl(label: String, control: Control, click: () -> Unit,
-                           modifier: Modifier = Modifier, highlighted: Boolean = false) {
+                           modifier: Modifier = Modifier, highlighted: Boolean = false, color: Color? = null) {
         Surface(onClick = click, modifier = modifier.size(42.dp).semantics { contentDescription = label },
-            shape = CircleShape, color = if (highlighted) Blue else Ink,
+            shape = CircleShape, color = color ?: if (highlighted) Blue else Ink,
             contentColor = Color.White, shadowElevation = 4.dp) {
             Box(contentAlignment = Alignment.Center) { ControlGlyph(control, Color.White, 19.dp) }
         }
@@ -1479,6 +1559,10 @@ class MainActivity : ComponentActivity() {
                     drawArc(color, 0f, 180f, false, Offset(w * .18f, h * .22f), Size(w * .64f, h * .54f),
                         style = Stroke(stroke, cap = StrokeCap.Round))
                     line(.5f, .76f, .5f, .96f)
+                }
+                Control.CLOSED -> {
+                    drawCircle(color, w * .42f, style = Stroke(stroke))
+                    line(.27f, .5f, .73f, .5f)
                 }
                 Control.PASTE -> {
                     drawRoundRect(color, Offset(w * .2f, h * .14f), Size(w * .6f, h * .8f),
@@ -1567,7 +1651,7 @@ private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Express
     stop { literal(22.0); literal(atZoom22) }
 }
 
-private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE }
+private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE, CLOSED }
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
 private val Amber = Color(0xFFFFC46B)
