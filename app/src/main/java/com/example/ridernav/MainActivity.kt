@@ -173,6 +173,7 @@ class MainActivity : ComponentActivity() {
     private var routeLineView: MapboxRouteLineView? = null
     private var routeGeometry: List<Point> = emptyList()
     private var smoothBearing: Double? = null
+    private var arrowBearing: Double? = null
     private var lastFollowFrame = 0L
     private var markers: CircleAnnotationManager? = null
     private var cameraSerial = 0L
@@ -872,9 +873,22 @@ class MainActivity : ComponentActivity() {
             duration = animationMillis
             interpolator = LinearInterpolator()
         }
+        // The arrow points a little way ahead along the route and eases between fixes, so a
+        // quick right-then-left doesn't flip it back and forth. Off the route it uses the GPS course.
+        val raw = result.enhancedLocation
+        val target = lookAheadBearing(Point.fromLngLat(raw.longitude, raw.latitude), ARROW_LOOK_AHEAD_METERS)
+            ?: raw.bearing
+        val previous = arrowBearing
+        val bearing = when {
+            target == null -> previous
+            previous == null || animationMillis == 0L -> target
+            else -> (previous + angleBetween(previous, target) * 0.6).mod(360.0)
+        }
+        arrowBearing = bearing
         navigationLocationProvider.changePosition(
-            location = result.enhancedLocation,
-            keyPoints = result.keyPoints,
+            location = if (bearing == null) raw else raw.toBuilder().bearing(bearing).build(),
+            keyPoints = if (bearing == null) result.keyPoints
+                else result.keyPoints.map { it.toBuilder().bearing(bearing).build() },
             latLngTransitionOptions = transition,
             bearingTransitionOptions = transition
         )
@@ -903,12 +917,12 @@ class MainActivity : ComponentActivity() {
             .bearing(bearing).build())
     }
 
-    /** Direction from the rider to a point 40 m further along the route, which changes gently on curves. */
-    private fun lookAheadBearing(from: Point): Double? {
+    /** Direction from the rider to a point [meters] further along the route, which changes gently on curves. */
+    private fun lookAheadBearing(from: Point, meters: Double = CAMERA_LOOK_AHEAD_METERS): Double? {
         val points = routeGeometry
         val progress = model.latestProgress ?: return null
         if (points.size < 2 || progress.currentState == RouteProgressState.OFF_ROUTE) return null
-        var remaining = 20.0
+        var remaining = meters
         var previous = from
         for (i in (progress.currentRouteGeometryIndex + 1).coerceAtLeast(1) until points.size) {
             val next = points[i]
@@ -923,7 +937,7 @@ class MainActivity : ComponentActivity() {
             previous = next
         }
         // Close to the end: only trust the remaining stretch if it is long enough to have a direction.
-        return if (40.0 - remaining > 8.0) bearingBetween(from, previous) else null
+        return if (meters - remaining > 8.0) bearingBetween(from, previous) else null
     }
     /** Places the rider in the lower part of the map, leaving more road ahead in view. */
     private fun followInsets(): EdgeInsets {
@@ -1846,6 +1860,10 @@ const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
+/** How far ahead on the route the camera looks to choose its direction. */
+private const val CAMERA_LOOK_AHEAD_METERS = 20.0
+/** How far ahead on the route the position arrow points; shorter, so it still turns at real corners. */
+private const val ARROW_LOOK_AHEAD_METERS = 15.0
 private const val CLOSURES_LAYER = "rider-closures"
 private const val ROUTE_LABELS_SOURCE = "rider-route-labels-source"
 private const val ROUTE_LABELS_LAYER = "rider-route-labels"
