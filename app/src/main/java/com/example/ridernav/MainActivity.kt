@@ -205,6 +205,14 @@ class MainActivity : ComponentActivity() {
         renderedBearing = bearing
         if (model.active && model.following && screenVisible) followRenderedPosition()
     }
+    /** Naming, renaming or removing a saved place. */
+    private sealed interface PlaceDialog {
+        data class SaveAddress(val address: RiderAddress) : PlaceDialog
+        data object SaveHere : PlaceDialog
+        data class Edit(val place: SavedPlace) : PlaceDialog
+    }
+    private var placeDialog by mutableStateOf<PlaceDialog?>(null)
+
     /** A closed path the rider tapped on the map, waiting for "open again?". */
     private var tappedClosure by mutableStateOf<ClosedPaths.Closure?>(null)
     private val mapClickListener = OnMapClickListener { point ->
@@ -1279,6 +1287,7 @@ class MainActivity : ComponentActivity() {
                 AddressEditor(onFind = { close(); model.findRoutes() }, onClose = close)
             }
         }
+        if (!inPip) placeDialog?.let { PlaceNameDialog(it) }
         if (!inPip) tappedClosure?.let { closure ->
             AlertDialog(onDismissRequest = { tappedClosure = null },
                 title = { Text("Path marked closed") },
@@ -1347,6 +1356,12 @@ class MainActivity : ComponentActivity() {
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             model.destination?.let { Text(it.fullAddress, fontSize = 13.sp, color = Muted,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                        }
+                        model.destination?.let { shown ->
+                            if (model.isSaved(shown)) ControlGlyph(Control.STAR, Amber, 20.dp)
+                            else TextButton(onClick = { placeDialog = PlaceDialog.SaveAddress(shown) }) {
+                                Text("Save", color = Blue)
+                            }
                         }
                     }
                 }
@@ -1590,19 +1605,32 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    !chosen && model.recents.isNotEmpty() -> {
-                        Text("Recent", Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
-                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
-                        model.recents.forEach { address ->
-                            Suggestion(Control.CLOCK, address.streetAddress, address.locality,
-                                onLongClick = { copyAddress(address) }) {
-                                model.chooseAddress(field, address)
+                    !chosen -> {
+                        // Saved places first (long-press to rename or remove), then recent addresses.
+                        if (model.savedPlaces.isNotEmpty() || field == AddressField.TO) SectionLabel("Saved")
+                        model.savedPlaces.forEach { place ->
+                            Suggestion(Control.STAR, place.name, place.address.streetAddress,
+                                onLongClick = { placeDialog = PlaceDialog.Edit(place) }) {
+                                model.chooseAddress(field, place.address)
                                 next()
                             }
                         }
+                        if (field == AddressField.TO) Suggestion(Control.PLUS, "Save where I am now",
+                            "Like where your moped is parked", Blue) { placeDialog = PlaceDialog.SaveHere }
+                        val recent = model.recents.filter { !model.isSaved(it) }
+                        if (recent.isNotEmpty()) {
+                            SectionLabel("Recent")
+                            recent.forEach { address ->
+                                Suggestion(Control.CLOCK, address.streetAddress, address.locality,
+                                    onLongClick = { copyAddress(address) }) {
+                                    model.chooseAddress(field, address)
+                                    next()
+                                }
+                            }
+                        } else if (model.savedPlaces.isEmpty()) Text(
+                            "Type a street and house number, or tap the microphone and say it.",
+                            Modifier.padding(12.dp), color = Muted)
                     }
-                    !chosen -> Text("Type a street and house number, or tap the microphone and say it.",
-                        Modifier.padding(12.dp), color = Muted)
                 }
             }
             Button(onClick = { keyboard?.hide(); onFind() }, enabled = model.canFindRoute,
@@ -1690,6 +1718,52 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun SectionLabel(text: String) {
+        Text(text, Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
+            fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
+    }
+
+    @Composable
+    private fun PlaceNameDialog(dialog: PlaceDialog) {
+        val editing = dialog as? PlaceDialog.Edit
+        var name by rememberSaveable(dialog) { mutableStateOf(editing?.place?.name.orEmpty()) }
+        val close = { placeDialog = null }
+        AlertDialog(onDismissRequest = close,
+            title = { Text(if (editing != null) "Saved place" else "Save place") },
+            text = {
+                Column {
+                    when (dialog) {
+                        is PlaceDialog.SaveAddress -> Text(dialog.address.fullAddress, color = Muted)
+                        PlaceDialog.SaveHere -> Text("Your current spot, from GPS.", color = Muted)
+                        is PlaceDialog.Edit -> Text(dialog.place.address.fullAddress, color = Muted)
+                    }
+                    OutlinedTextField(value = name, onValueChange = { name = it.take(40) }, singleLine = true,
+                        label = { Text("Name") }, placeholder = { Text("Moped, Home, Hub\u2026") },
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    when (dialog) {
+                        is PlaceDialog.SaveAddress -> model.savePlace(name, dialog.address)
+                        PlaceDialog.SaveHere -> model.saveCurrentLocation(name.ifBlank { "Saved spot" })
+                        is PlaceDialog.Edit -> model.renamePlace(dialog.place, name)
+                    }
+                    close()
+                }) { Text("Save", color = Blue) }
+            },
+            dismissButton = {
+                Row {
+                    if (editing != null) TextButton(onClick = { model.removePlace(editing.place); close() }) {
+                        Text("Remove", color = EndRed)
+                    }
+                    TextButton(onClick = close) { Text("Cancel", color = Muted) }
+                }
+            })
+    }
+
+    @Composable
     private fun Suggestion(icon: Control, title: String, subtitle: String, tint: Color = Ink,
                            onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
         Surface(color = Color.Transparent, shape = RoundedCornerShape(12.dp),
@@ -1749,6 +1823,18 @@ class MainActivity : ComponentActivity() {
                     drawArc(color, 0f, 180f, false, Offset(w * .18f, h * .22f), Size(w * .64f, h * .54f),
                         style = Stroke(stroke, cap = StrokeCap.Round))
                     line(.5f, .76f, .5f, .96f)
+                }
+                Control.STAR -> {
+                    val star = Path()
+                    for (i in 0 until 10) {
+                        val radius = if (i % 2 == 0) .48f else .2f
+                        val angle = Math.toRadians(-90.0 + i * 36.0)
+                        val x = w * (.5f + radius * kotlin.math.cos(angle).toFloat())
+                        val y = h * (.52f + radius * kotlin.math.sin(angle).toFloat())
+                        if (i == 0) star.moveTo(x, y) else star.lineTo(x, y)
+                    }
+                    star.close()
+                    drawPath(star, color)
                 }
                 Control.CLOSED -> {
                     drawCircle(color, w * .42f, style = Stroke(stroke))
@@ -1852,7 +1938,7 @@ private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Express
     stop { literal(22.0); literal(atZoom22) }
 }
 
-private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE, CLOSED }
+private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE, CLOSED, STAR }
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
 private val Amber = Color(0xFFFFC46B)

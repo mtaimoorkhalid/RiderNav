@@ -173,6 +173,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var recents by mutableStateOf(RiderAddress.listFromJson(prefs.getString("recents", null)))
         private set
+    /** Named places the rider keeps, like "Moped". */
+    var savedPlaces by mutableStateOf(SavedPlace.listFromJson(prefs.getString("saved", null)))
+        private set
     var guidance by mutableStateOf(RiderGuidance())
         private set
     var currentPoint by mutableStateOf<Point?>(null)
@@ -470,6 +473,45 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         }
         rememberAddress(address)
         status = "Address selected. Tap Find cycling routes."
+    }
+
+    fun isSaved(address: RiderAddress): Boolean = savedPlaces.any { it.address.fullAddress == address.fullAddress }
+
+    fun savePlace(name: String, address: RiderAddress) {
+        val label = name.trim().ifBlank { address.streetAddress }
+        savedPlaces = (savedPlaces.filter { it.name != label && it.address.fullAddress != address.fullAddress } +
+            SavedPlace(label, address)).takeLast(SavedPlace.MAX)
+        prefs.edit().putString("saved", SavedPlace.listToJson(savedPlaces)).apply()
+        status = "Saved \"$label\"."
+    }
+
+    /** Saves the rider's current spot, e.g. where the moped is parked, with the street address if known. */
+    fun saveCurrentLocation(name: String) {
+        val here = currentPoint ?: run {
+            status = "Waiting for GPS before saving this spot."
+            return
+        }
+        scope.launch {
+            val nearest = runCatching { addresses.reverse(here) }.getOrNull()
+            val address = when {
+                nearest != null && distanceBetween(nearest.pin, here) < 40.0 -> nearest.copy(pin = here)
+                nearest != null -> RiderAddress("Near ${nearest.streetAddress}", nearest.locality,
+                    "Near ${nearest.fullAddress}", here, here)
+                else -> RiderAddress("Saved spot", "", "Saved spot", here, here)
+            }
+            savePlace(name, address)
+        }
+    }
+
+    fun renamePlace(place: SavedPlace, name: String) {
+        val label = name.trim().ifBlank { return }
+        savedPlaces = savedPlaces.map { if (it == place) it.copy(name = label) else it }
+        prefs.edit().putString("saved", SavedPlace.listToJson(savedPlaces)).apply()
+    }
+
+    fun removePlace(place: SavedPlace) {
+        savedPlaces = savedPlaces.filter { it != place }
+        prefs.edit().putString("saved", SavedPlace.listToJson(savedPlaces)).apply()
     }
 
     private fun rememberAddress(address: RiderAddress) {
