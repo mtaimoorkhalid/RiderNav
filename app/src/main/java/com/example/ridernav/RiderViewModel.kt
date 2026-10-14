@@ -40,6 +40,8 @@ import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+enum class MapTheme { AUTO, DAY, NIGHT }
+
 data class RiderGuidance(
     val instruction: String = "Starting guidance…",
     val road: String = "",
@@ -62,6 +64,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val addresses = AddressSearch(token)
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
+    private val offline = OfflineMaps(navigation) { offlineState = it }
+    private var autoRoutePending = false
+    private var smoothedSpeed = 0.0
     private var searchJob: Job? = null
     private var searchSerial = 0L
     private var routeSerial = 0L
@@ -101,7 +106,24 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var following by mutableStateOf(false)
         private set
-    var voiceEnabled by mutableStateOf(false)
+    var voiceEnabled by mutableStateOf(prefs.getBoolean("voice", false))
+        private set
+    var mapTheme by mutableStateOf(runCatching { MapTheme.valueOf(prefs.getString("theme", null)!!) }
+        .getOrDefault(MapTheme.AUTO))
+        private set
+    /** The rider's own zoom preference while following, added to the speed-based zoom. */
+    var zoomOffset by mutableStateOf(prefs.getFloat("zoomOffset", 0f).toDouble())
+        private set
+    var offlineState by mutableStateOf<OfflineState>(OfflineState.Checking)
+        private set
+    /** An address that arrived from another app during a ride, waiting for the rider's choice. */
+    var pendingExternal by mutableStateOf<RiderAddress?>(null)
+        private set
+    /** The stop to go to after this ride arrives. */
+    var nextDestination by mutableStateOf<RiderAddress?>(null)
+        private set
+    /** Bumped to ask the screen to open the address editor, e.g. to pick from shared-address matches. */
+    var editorRequest by mutableStateOf(0L)
         private set
     var voiceStatus by mutableStateOf("Preparing voice…")
         private set
@@ -134,6 +156,19 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             (fromGps || fromAddress != null)
     val canStart: Boolean get() = !active && !routing && chosenRoute != null && destination != null
     val canSwap: Boolean get() = !active && !fromGps
+    val nearArrival: Boolean get() = active && (latestProgress?.distanceRemaining ?: Float.MAX_VALUE) < 150f
+    /** Closer when slow or arriving, wider when fast, so the road ahead stays readable. */
+    val followZoom: Double get() {
+        val speed = smoothedSpeed
+        val base = when {
+            nearArrival -> 18.9
+            speed <= 2.5 -> 18.3
+            speed >= 9.0 -> 17.2
+            else -> 18.3 - (speed - 2.5) / 6.5 * 1.1
+        }
+        return (base + zoomOffset).coerceIn(14.0, 20.0)
+    }
+    val followPitch: Double get() = if (nearArrival) 15.0 else 40.0
 
     private val locationObserver = object : LocationObserver {
         override fun onNewRawLocation(rawLocation: Location) {}
@@ -141,6 +176,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             if (!active || closed) return
             matcher = locationMatcherResult
             val location = locationMatcherResult.enhancedLocation
+            location.speed?.takeIf { it.isFinite() && it >= 0.0 }?.let { smoothedSpeed = smoothedSpeed * 0.7 + it * 0.3 }
             currentPoint = Point.fromLngLat(location.longitude, location.latitude)
             locationRevision++
         }
@@ -180,6 +216,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.registerRouteProgressObserver(progressObserver)
         navigation.registerRoutesObserver(routesObserver)
         navigation.registerVoiceInstructionsObserver(voiceObserver)
+        offline.refresh()
     }
 
     fun hasLocationPermission(): Boolean = listOf(
@@ -191,6 +228,98 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (active || closed) return
         currentPoint = point
         locationRevision++
+        if (autoRoutePending && destination != null && !routing) {
+            autoRoutePending = false
+            findRoutes()
+        }
+    }
+
+    /**
+     * Takes a link or text from another app (geo:, Google Maps, Waze, a shared address) and
+     * routes there from GPS. During a ride the rider chooses: switch now, or go there next.
+     */
+    fun openExternal(raw: String) {
+        if (closed) return
+        status = "Reading shared address…"
+        scope.launch {
+            try {
+                val text = ExternalDestinationParser.shortLink(raw)?.let { addresses.expandLink(it) } ?: raw
+                when (val parsed = ExternalDestinationParser.parse(text)) {
+                    null -> status = "Couldn't find an address in what was shared."
+                    is ExternalDestination.Coordinates -> deliver(addressAt(parsed))
+                    is ExternalDestination.Query -> {
+                        val matches = addresses.search(parsed.text, currentPoint)
+                        val best = matches.firstOrNull()
+                        when {
+                            best != null && (best.confident || active) -> deliver(best)
+                            else -> {
+                                // Not sure which address was meant: let the rider pick.
+                                useGps()
+                                destination = null
+                                toQuery = parsed.text
+                                searchField = AddressField.TO
+                                searchResults = matches
+                                searchError = if (matches.isEmpty()) "No address found for \"${parsed.text}\"." else ""
+                                editorRequest++
+                            }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                status = if (error is IOException) "No internet to look up the shared address."
+                else error.message ?: "Couldn't open the shared address."
+            }
+        }
+    }
+
+    private suspend fun addressAt(shared: ExternalDestination.Coordinates): RiderAddress {
+        val pin = Point.fromLngLat(shared.longitude, shared.latitude)
+        val nearest = runCatching { addresses.reverse(pin) }.getOrNull()
+        val name = nearest?.streetAddress ?: shared.label ?: "Shared location"
+        // Route to the address's entrance when it is close to the shared pin.
+        val routeTo = nearest?.point?.takeIf { distanceBetween(it, pin) < 60.0 } ?: pin
+        return RiderAddress(name, nearest?.locality.orEmpty(), nearest?.fullAddress ?: name, routeTo, pin)
+    }
+
+    private fun deliver(address: RiderAddress) {
+        if (active) pendingExternal = address else goTo(address)
+    }
+
+    private fun goTo(address: RiderAddress) {
+        dismissSearch()
+        fromGps = true
+        fromQuery = ""
+        fromAddress = null
+        invalidatePreview()
+        destination = address
+        toQuery = address.fullAddress
+        rememberAddress(address)
+        if (currentPoint != null) findRoutes() else {
+            autoRoutePending = true
+            status = "Waiting for GPS to plan the route…"
+        }
+    }
+
+    fun switchToPending() {
+        val address = pendingExternal ?: return
+        pendingExternal = null
+        stop()
+        goTo(address)
+    }
+    fun queuePending() {
+        nextDestination = pendingExternal ?: return
+        pendingExternal = null
+    }
+    fun dismissPending() {
+        pendingExternal = null
+    }
+    fun goToNext() {
+        val next = nextDestination ?: return
+        if (active) stop()
+        nextDestination = null
+        goTo(next)
     }
 
     fun editFrom(text: String) {
@@ -286,9 +415,13 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             destination = address
             toQuery = address.fullAddress
         }
+        rememberAddress(address)
+        status = "Address selected. Tap Find cycling routes."
+    }
+
+    private fun rememberAddress(address: RiderAddress) {
         recents = (listOf(address) + recents.filter { it.fullAddress != address.fullAddress }).take(8)
         prefs.edit().putString("recents", RiderAddress.listToJson(recents)).apply()
-        status = "Address selected. Tap Find cycling routes."
     }
 
     fun dismissSearch() {
@@ -491,11 +624,28 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.setNavigationRoutes(emptyList())
         status = if (arrived) "You have arrived." else "Navigation stopped."
         cameraCommand++
+        // A queued delivery is planned as soon as this one arrives.
+        if (arrived) nextDestination?.let { next ->
+            nextDestination = null
+            goTo(next)
+        }
     }
     fun toggleVoice() {
         voiceEnabled = !voiceEnabled
+        prefs.edit().putBoolean("voice", voiceEnabled).apply()
         if (!voiceEnabled) voice.stop() else if (active) repeatInstruction()
     }
+    fun chooseMapTheme(theme: MapTheme) {
+        mapTheme = theme
+        prefs.edit().putString("theme", theme.name).apply()
+    }
+    fun adjustZoomOffset(delta: Double) {
+        zoomOffset = (zoomOffset + delta).coerceIn(-2.0, 1.5)
+        prefs.edit().putFloat("zoomOffset", zoomOffset.toFloat()).apply()
+    }
+    fun downloadOfflineMap() = offline.download()
+    fun cancelOfflineMap() = offline.cancel()
+    fun removeOfflineMap() = offline.remove()
     fun repeatInstruction() {
         if (active && voiceEnabled) {
             val distance = guidance.turnDistance.takeIf { it.isNotBlank() }?.let { "In $it" }
@@ -519,11 +669,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (active) stop()
         dismissSearch()
         invalidatePreview()
+        autoRoutePending = false
+        nextDestination = null
         status = "Enter a destination, then find cycling routes."
         guidance = RiderGuidance()
     }
 
     override fun onCleared() {
+        offline.cancel()
         closed = true
         active = false
         searchSerial++

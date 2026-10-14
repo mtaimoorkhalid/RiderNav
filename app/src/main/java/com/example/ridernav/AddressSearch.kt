@@ -9,11 +9,17 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+/**
+ * [point] is where the route ends (the entrance on the street, when Mapbox knows it).
+ * [pin] is the building itself, used for the marker and the building highlight.
+ */
 data class RiderAddress(
     val streetAddress: String,
     val locality: String,
     val fullAddress: String,
-    val point: Point
+    val point: Point,
+    val pin: Point = point,
+    val confident: Boolean = false
 ) {
     companion object {
         fun listToJson(addresses: List<RiderAddress>): String = JSONArray().apply {
@@ -23,7 +29,9 @@ data class RiderAddress(
                     .put("locality", address.locality)
                     .put("full", address.fullAddress)
                     .put("lon", address.point.longitude())
-                    .put("lat", address.point.latitude()))
+                    .put("lat", address.point.latitude())
+                    .put("pinLon", address.pin.longitude())
+                    .put("pinLat", address.pin.latitude()))
             }
         }.toString()
 
@@ -36,9 +44,12 @@ data class RiderAddress(
                     val lon = item.optDouble("lon", Double.NaN)
                     val lat = item.optDouble("lat", Double.NaN)
                     val street = item.optString("street")
-                    if (!lon.isFinite() || !lat.isFinite() || street.isBlank()) null
-                    else RiderAddress(street, item.optString("locality"), item.optString("full"),
-                        Point.fromLngLat(lon, lat))
+                    if (!lon.isFinite() || !lat.isFinite() || street.isBlank()) return@mapNotNull null
+                    val point = Point.fromLngLat(lon, lat)
+                    val pinLon = item.optDouble("pinLon", Double.NaN)
+                    val pinLat = item.optDouble("pinLat", Double.NaN)
+                    val pin = if (pinLon.isFinite() && pinLat.isFinite()) Point.fromLngLat(pinLon, pinLat) else point
+                    RiderAddress(street, item.optString("locality"), item.optString("full"), point, pin)
                 }
             }.getOrDefault(emptyList())
         }
@@ -66,64 +77,109 @@ class AddressSearch(private val token: String) {
             near?.let {
                 uri.appendQueryParameter("proximity", "${it.longitude()},${it.latitude()}")
             }
-            val connection = URL(uri.build().toString()).openConnection() as HttpURLConnection
-            try {
-                connection.connectTimeout = 15000
-                connection.readTimeout = 15000
-                connection.requestMethod = "GET"
-                val code = connection.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException(when (code) {
-                        401 -> "Mapbox rejected the access token."
-                        403 -> "Address search is unavailable for this Mapbox account/token."
-                        429 -> "Address-search limit reached. Try again later."
-                        else -> "Address search failed (HTTP $code)."
-                    })
+            parseFeatures(request(uri.build().toString()))
+        }
+
+    /** The street address at a point, used when another app shares only coordinates. */
+    suspend fun reverse(point: Point): RiderAddress? =
+        withContext(Dispatchers.IO) {
+            val uri = Uri.parse("https://api.mapbox.com/search/geocode/v6/reverse")
+                .buildUpon()
+                .appendQueryParameter("longitude", point.longitude().toString())
+                .appendQueryParameter("latitude", point.latitude().toString())
+                .appendQueryParameter("access_token", token)
+                .appendQueryParameter("types", "address")
+                .appendQueryParameter("language", "en")
+                .appendQueryParameter("limit", "1")
+            parseFeatures(request(uri.build().toString())).firstOrNull()
+        }
+
+    /** Follows a short link (maps.app.goo.gl) to the full map link it stands for. */
+    suspend fun expandLink(link: String): String =
+        withContext(Dispatchers.IO) {
+            var current = link
+            repeat(5) {
+                val connection = URL(current).openConnection() as HttpURLConnection
+                try {
+                    connection.instanceFollowRedirects = false
+                    connection.connectTimeout = 10000
+                    connection.readTimeout = 10000
+                    connection.requestMethod = "GET"
+                    val next = connection.getHeaderField("Location")
+                    if (connection.responseCode !in 300..399 || next.isNullOrBlank()) return@withContext current
+                    current = URL(URL(current), next).toString()
+                } finally {
+                    connection.disconnect()
                 }
-                val json = connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
-                val features = json.optJSONArray("features") ?: return@withContext emptyList()
-                buildList {
-                    for (i in 0 until features.length()) {
-                        val feature = features.optJSONObject(i) ?: continue
-                        val properties = feature.optJSONObject("properties") ?: continue
-                        if (properties.optString("feature_type") != "address") continue
-                        val street = properties.cleanString("name_preferred")
-                            .ifBlank { properties.cleanString("name") }
-                        val place = properties.cleanString("place_formatted")
-                        val full = properties.cleanString("full_address")
-                            .ifBlank { listOf(street, place).filter { it.isNotBlank() }.joinToString(", ") }
-                        val coordinates = properties.optJSONObject("coordinates")
-                        val routable = coordinates?.optJSONArray("routable_points")
-                        var routePoint: Point? = null
-                        if (routable != null) {
-                            for (r in 0 until routable.length()) {
-                                val item = routable.optJSONObject(r) ?: continue
-                                if (item.optString("name") == "default") {
-                                    routePoint = item.pointOrNull()
-                                    if (routePoint != null) break
-                                }
-                            }
-                        }
-                        routePoint = routePoint ?: coordinates?.pointOrNull()
-                        if (routePoint == null) {
-                            val xy = feature.optJSONObject("geometry")?.optJSONArray("coordinates")
-                            if (xy != null && xy.length() >= 2) {
-                                val lon = xy.optDouble(0, Double.NaN)
-                                val lat = xy.optDouble(1, Double.NaN)
-                                if (lon.isFinite() && lat.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
-                                    routePoint = Point.fromLngLat(lon, lat)
-                                }
-                            }
-                        }
-                        if (routePoint != null && street.isNotBlank()) {
-                            add(RiderAddress(street, place, full, routePoint))
+            }
+            current
+        }
+
+    private fun request(url: String): JSONObject {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 15000
+            connection.readTimeout = 15000
+            connection.requestMethod = "GET"
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException(when (code) {
+                    401 -> "Mapbox rejected the access token."
+                    403 -> "Address search is unavailable for this Mapbox account/token."
+                    429 -> "Address-search limit reached. Try again later."
+                    else -> "Address search failed (HTTP $code)."
+                })
+            }
+            return connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun parseFeatures(json: JSONObject): List<RiderAddress> {
+        val features = json.optJSONArray("features") ?: return emptyList()
+        return buildList {
+            for (i in 0 until features.length()) {
+                val feature = features.optJSONObject(i) ?: continue
+                val properties = feature.optJSONObject("properties") ?: continue
+                if (properties.optString("feature_type") != "address") continue
+                val street = properties.cleanString("name_preferred")
+                    .ifBlank { properties.cleanString("name") }
+                val place = properties.cleanString("place_formatted")
+                val full = properties.cleanString("full_address")
+                    .ifBlank { listOf(street, place).filter { it.isNotBlank() }.joinToString(", ") }
+                val coordinates = properties.optJSONObject("coordinates")
+                var pin = coordinates?.pointOrNull()
+                if (pin == null) {
+                    val xy = feature.optJSONObject("geometry")?.optJSONArray("coordinates")
+                    if (xy != null && xy.length() >= 2) {
+                        val lon = xy.optDouble(0, Double.NaN)
+                        val lat = xy.optDouble(1, Double.NaN)
+                        if (lon.isFinite() && lat.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                            pin = Point.fromLngLat(lon, lat)
                         }
                     }
-                }.distinctBy { it.fullAddress }
-            } finally {
-                connection.disconnect()
+                }
+                val routable = coordinates?.optJSONArray("routable_points")
+                var routePoint: Point? = null
+                if (routable != null) {
+                    for (r in 0 until routable.length()) {
+                        val item = routable.optJSONObject(r) ?: continue
+                        if (item.optString("name") == "default") {
+                            routePoint = item.pointOrNull()
+                            if (routePoint != null) break
+                        }
+                    }
+                }
+                routePoint = routePoint ?: pin
+                val confidence = properties.optJSONObject("match_code")?.optString("confidence")
+                if (routePoint != null && street.isNotBlank()) {
+                    add(RiderAddress(street, place, full, routePoint, pin ?: routePoint,
+                        confident = confidence == "exact" || confidence == "high"))
+                }
             }
-        }
+        }.distinctBy { it.fullAddress }
+    }
 
     private fun JSONObject.cleanString(key: String): String =
         if (isNull(key)) "" else optString(key).trim()

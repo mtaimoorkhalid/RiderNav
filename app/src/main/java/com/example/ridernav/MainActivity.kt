@@ -3,6 +3,7 @@ package com.example.ridernav
 import android.Manifest
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -60,17 +61,37 @@ import androidx.lifecycle.ViewModelProvider
 import com.mapbox.android.gestures.MoveGestureDetector
 import com.mapbox.android.gestures.RotateGestureDetector
 import com.mapbox.android.gestures.StandardScaleGestureDetector
+import com.mapbox.common.Cancelable
+import com.mapbox.geojson.FeatureCollection
 import com.mapbox.geojson.LineString
+import com.mapbox.geojson.MultiPolygon
+import com.mapbox.geojson.Polygon
 import com.mapbox.geojson.Point
 import com.mapbox.maps.CameraOptions
 import com.mapbox.maps.ImageHolder
 import com.mapbox.maps.EdgeInsets
 import com.mapbox.maps.MapView
+import com.mapbox.maps.RenderedQueryGeometry
+import com.mapbox.maps.RenderedQueryOptions
+import com.mapbox.maps.ScreenBox
+import com.mapbox.maps.ScreenCoordinate
 import com.mapbox.maps.Style
 import com.mapbox.maps.extension.style.expressions.generated.Expression
 import com.mapbox.maps.extension.style.image.image
 import com.mapbox.maps.extension.style.layers.generated.symbolLayer
 import com.mapbox.maps.extension.style.layers.generated.SymbolLayer
+import com.mapbox.maps.extension.style.layers.Layer
+import com.mapbox.maps.extension.style.layers.addLayer
+import com.mapbox.maps.extension.style.layers.addLayerBelow
+import com.mapbox.maps.extension.style.layers.getLayer
+import com.mapbox.maps.extension.style.layers.generated.fillLayer
+import com.mapbox.maps.extension.style.layers.generated.lineLayer
+import com.mapbox.maps.extension.style.layers.properties.generated.LineCap
+import com.mapbox.maps.extension.style.layers.properties.generated.LineJoin
+import com.mapbox.maps.extension.style.sources.addSource
+import com.mapbox.maps.extension.style.sources.generated.GeoJsonSource
+import com.mapbox.maps.extension.style.sources.generated.geoJsonSource
+import com.mapbox.maps.extension.style.sources.getSourceAs
 import com.mapbox.maps.extension.style.layers.getLayerAs
 import com.mapbox.maps.extension.style.layers.properties.generated.TextAnchor
 import com.mapbox.maps.extension.style.layers.properties.generated.Visibility
@@ -98,11 +119,13 @@ import com.mapbox.maps.plugin.PuckBearing
 import com.mapbox.maps.plugin.locationcomponent.location
 import com.mapbox.maps.plugin.logo.logo
 import com.mapbox.maps.plugin.scalebar.scalebar
+import com.mapbox.navigation.ui.maps.NavigationStyles
 import com.mapbox.navigation.ui.maps.location.NavigationLocationProvider
 import com.mapbox.navigation.base.trip.model.RouteProgressState
 import com.mapbox.navigation.ui.maps.route.arrow.api.MapboxRouteArrowApi
 import com.mapbox.navigation.ui.maps.route.arrow.api.MapboxRouteArrowView
 import com.mapbox.navigation.ui.maps.route.arrow.model.RouteArrowOptions
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -128,6 +151,9 @@ class MainActivity : ComponentActivity() {
     private var dictationField: AddressField? = null
     private var topOverlayPixels = 0
     private var bottomOverlayPixels = 0
+    private var nightMap: Boolean? = null
+    private var idleWatch: Cancelable? = null
+    private var highlightedFor: Point? = null
 
     private val positionListener = OnIndicatorPositionChangedListener { point ->
         renderedPoint = point
@@ -207,28 +233,73 @@ class MainActivity : ComponentActivity() {
         map.gestures.addOnMoveListener(moveListener)
         map.gestures.addOnScaleListener(scaleListener)
         map.gestures.addOnRotateListener(rotateListener)
-        map.mapboxMap.loadStyle(style(Style.MAPBOX_STREETS) {
-            +vectorSource("rider-street-details") { url("mapbox://mapbox.mapbox-streets-v8") }
+        idleWatch = map.mapboxMap.subscribeMapIdle { highlightDestinationBuilding() }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (model.searchField != null) model.dismissSearch()
+                else if (model.active) moveTaskToBack(true)
+                else finish()
+            }
+        })
+        setContent { MaterialTheme { RiderScreen() } }
+        if (!model.hasLocationPermission()) {
+            locationPermission.launch(arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
+            ))
+        }
+        if (savedInstanceState == null) handleIncoming(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncoming(intent)
+    }
+
+    /** An address opened or shared from another app: "Open in maps", a map link or plain text. */
+    private fun handleIncoming(intent: Intent?) {
+        val shared = when (intent?.action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
+            else -> null
+        }
+        if (!shared.isNullOrBlank()) model.openExternal(shared)
+    }
+
+    /** Loads the day or night map with RiderNav's own layers, then rebuilds what is drawn on it. */
+    private fun loadMapStyle(night: Boolean) {
+        if (nightMap == night) return
+        nightMap = night
+        styleReady = false
+        highlightedFor = null
+        lines?.let { map.annotations.removeAnnotationManager(it) }
+        markers?.let { map.annotations.removeAnnotationManager(it) }
+        lines = null
+        markers = null
+        routeArrowView = null
+        val halo = if (night) "#1B232C" else "#FFFFFF"
+        map.mapboxMap.loadStyle(style(if (night) NavigationStyles.NAVIGATION_NIGHT_STYLE else Style.MAPBOX_STREETS) {
+            +vectorSource(DETAILS_SOURCE) { url(OfflineMaps.STREET_DETAILS) }
             +image("rider-food-icon", foodIcon())
-            +symbolLayer("rider-house-numbers", "rider-street-details") {
+            +symbolLayer("rider-house-numbers", DETAILS_SOURCE) {
                 sourceLayer("housenum_label")
                 minZoom(16.5)
                 textField(Expression.get("house_num"))
                 textSize(12.0)
-                textColor("#526273")
-                textHaloColor("#FFFFFF")
+                textColor(if (night) "#C9D4DE" else "#526273")
+                textHaloColor(halo)
                 textHaloWidth(1.2)
                 textPadding(2.0)
                 textAllowOverlap(false)
             }
-            +symbolLayer("rider-food-labels", "rider-street-details") {
+            +symbolLayer("rider-food-labels", DETAILS_SOURCE) {
                 sourceLayer("poi_label")
                 minZoom(15.0)
                 filter(Expression.eq(Expression.get("class"), Expression.literal("food_and_drink")))
                 textField(Expression.get("name"))
                 textSize(13.0)
-                textColor("#9B5413")
-                textHaloColor("#FFFFFF")
+                textColor(if (night) "#F2B46D" else "#9B5413")
+                textHaloColor(halo)
                 textHaloWidth(1.5)
                 textAnchor(TextAnchor.TOP)
                 textOffset(listOf(0.0, 0.9))
@@ -240,6 +311,7 @@ class MainActivity : ComponentActivity() {
                 textAllowOverlap(false)
             }
         }) { loadedStyle ->
+            if (nightMap != night) return@loadStyle
             // Use one house-number layer and one set of food labels, avoiding duplicates.
             loadedStyle.getLayerAs<SymbolLayer>("housenum-label")?.visibility(Visibility.NONE)
             loadedStyle.getLayerAs<SymbolLayer>("poi-label")?.let { poi ->
@@ -247,10 +319,45 @@ class MainActivity : ComponentActivity() {
                 val previous = poi.filter
                 poi.filter(if (previous == null) notFood else Expression.all(previous, notFood))
             }
-            val routeBelow = if (loadedStyle.getLayerAs<SymbolLayer>("road-label") != null)
-                "road-label" else "rider-house-numbers"
+            // Car traffic colours mean nothing on a bike and compete with the route line.
+            loadedStyle.styleLayers.filter { it.id.contains("traffic") }
+                .forEach { loadedStyle.getLayer(it.id)?.visibility(Visibility.NONE) }
+            // Everything RiderNav draws goes under the map's labels, so street names stay readable.
+            val labels = loadedStyle.styleLayers.firstOrNull { it.type == "symbol" }?.id
+            fun addUnderLabels(layer: Layer) {
+                if (labels != null) loadedStyle.addLayerBelow(layer, labels) else loadedStyle.addLayer(layer)
+            }
+            loadedStyle.addSource(geoJsonSource(BUILDING_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            addUnderLabels(fillLayer("rider-destination-building", BUILDING_SOURCE) {
+                fillColor("#D63C39")
+                fillOpacity(if (night) 0.4 else 0.28)
+            })
+            addUnderLabels(lineLayer("rider-destination-building-outline", BUILDING_SOURCE) {
+                lineColor("#D63C39")
+                lineWidth(2.0)
+            })
+            // Separate cycle tracks, the way the Foodora map shows them.
+            addUnderLabels(lineLayer("rider-cycle-tracks", DETAILS_SOURCE) {
+                sourceLayer("road")
+                filter(Expression.eq(Expression.get("type"), Expression.literal("cycleway")))
+                minZoom(12.0)
+                lineColor(if (night) "#3FBF7F" else "#1E9E5A")
+                lineOpacity(0.85)
+                lineCap(LineCap.ROUND)
+                lineJoin(LineJoin.ROUND)
+                lineWidth(Expression.interpolate {
+                    linear()
+                    zoom()
+                    stop { literal(12.0); literal(1.0) }
+                    stop { literal(15.0); literal(2.2) }
+                    stop { literal(18.0); literal(4.5) }
+                })
+            })
             lines = map.annotations.createPolylineAnnotationManager(
-                annotationConfig = AnnotationConfig(belowLayerId = routeBelow, layerId = "rider-route-line")
+                annotationConfig = AnnotationConfig(belowLayerId = labels ?: "rider-house-numbers",
+                    layerId = "rider-route-line")
             )
             @Suppress("DEPRECATION")
             val arrowOptions = RouteArrowOptions.Builder(this)
@@ -265,22 +372,41 @@ class MainActivity : ComponentActivity() {
             routeArrowView = MapboxRouteArrowView(arrowOptions)
             markers = map.annotations.createCircleAnnotationManager()
             map.location.locationPuck = LocationPuck2D(topImage = ImageHolder.from(locationArrow()))
-            styleReady = true
             map.scalebar.updateSettings { enabled = false }
+            styleReady = true
             enableMapLocation()
         }
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (model.searchField != null) model.dismissSearch()
-                else if (model.active) moveTaskToBack(true)
-                else finish()
-            }
-        })
-        setContent { MaterialTheme { RiderScreen() } }
-        if (!model.hasLocationPermission()) {
-            locationPermission.launch(arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
-            ))
+    }
+
+    /** Fills the destination's building in red once it is on screen. */
+    private fun highlightDestinationBuilding() {
+        if (!styleReady) return
+        val style = map.mapboxMap.style ?: return
+        val source = style.getSourceAs<GeoJsonSource>(BUILDING_SOURCE) ?: return
+        val target = model.destination?.pin
+        if (target != highlightedFor && highlightedFor != null) {
+            source.featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            highlightedFor = null
+        }
+        if (target == null || target == highlightedFor || map.mapboxMap.cameraState.zoom < 15.0) return
+        val pixel = map.mapboxMap.pixelForCoordinate(target)
+        if (pixel.x < 0 || pixel.y < 0 || pixel.x > map.width || pixel.y > map.height) return
+        val buildingLayers = style.styleLayers
+            .filter { it.id.contains("building") && !it.id.startsWith("rider-") && it.type.startsWith("fill") }
+            .map { it.id }
+        if (buildingLayers.isEmpty()) return
+        val reach = 4.0 * resources.displayMetrics.density
+        map.mapboxMap.queryRenderedFeatures(
+            RenderedQueryGeometry(ScreenBox(ScreenCoordinate(pixel.x - reach, pixel.y - reach),
+                ScreenCoordinate(pixel.x + reach, pixel.y + reach))),
+            RenderedQueryOptions(buildingLayers, null)
+        ) { result ->
+            val outline = result.value?.firstNotNullOfOrNull { found ->
+                found.queriedFeature.feature.geometry()?.takeIf { it is Polygon || it is MultiPolygon }
+            } ?: return@queryRenderedFeatures
+            if (model.destination?.pin != target) return@queryRenderedFeatures
+            map.mapboxMap.style?.getSourceAs<GeoJsonSource>(BUILDING_SOURCE)?.geometry(outline)
+            highlightedFor = target
         }
     }
 
@@ -313,6 +439,7 @@ class MainActivity : ComponentActivity() {
         map.location.removeOnIndicatorPositionChangedListener(positionListener)
         map.location.removeOnIndicatorBearingChangedListener(bearingListener)
         routeArrowApi.clearArrows()
+        idleWatch?.cancel()
         // MapView's lifecycle plugin owns its cleanup. Navigation is owned by the ViewModel.
         super.onDestroy()
     }
@@ -429,7 +556,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun drawMarkers() {
         markers?.deleteAll()
-        model.destination?.point?.let { addMarker(it, "#D63C39") }
+        model.destination?.pin?.let { addMarker(it, "#D63C39") }
         if (!model.fromGps) model.fromAddress?.point?.let { addMarker(it, "#237A4A") }
     }
     private fun addMarker(point: Point, color: String) {
@@ -480,10 +607,21 @@ class MainActivity : ComponentActivity() {
     private fun followRenderedPosition() {
         val point = renderedPoint ?: return
         if (!model.active || !model.following || !screenVisible || !styleReady) return
-        // Keep the current zoom, pitch and padding; only follow the rendered puck.
-        // These small per-frame camera changes replace jumps to each raw target fix.
+        // Follow the rendered puck every frame. Zoom and tilt drift towards the speed-based
+        // target a little each frame, so speeding up or arriving changes the view smoothly.
+        val camera = map.mapboxMap.cameraState
         map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
-            .bearing(renderedBearing ?: map.mapboxMap.cameraState.bearing).build())
+            .zoom(camera.zoom + (model.followZoom - camera.zoom) * 0.06)
+            .pitch(camera.pitch + (model.followPitch - camera.pitch) * 0.06)
+            .padding(followInsets())
+            .bearing(renderedBearing ?: camera.bearing).build())
+    }
+    /** Places the rider in the lower part of the map, leaving more road ahead in view. */
+    private fun followInsets(): EdgeInsets {
+        val unit = resources.displayMetrics.density.toDouble()
+        val height = map.height.coerceAtLeast(1).toDouble()
+        return EdgeInsets(maxOf(topOverlayPixels + 16 * unit, height * 0.42), 0.0,
+            bottomOverlayPixels + 16 * unit, 0.0)
     }
     private fun drawManeuverArrow() {
         val style = map.mapboxMap.style ?: return
@@ -504,11 +642,17 @@ class MainActivity : ComponentActivity() {
         val point = (if (model.active) renderedPoint else null) ?: model.currentPoint ?: return
         cameraSerial++
         map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
-            .zoom(if (model.active) 18.0 else 16.5)
+            .zoom(if (model.active) model.followZoom else 16.5)
             .bearing(if (model.active) renderedBearing ?: model.matcher?.enhancedLocation?.bearing ?: 0.0 else 0.0)
-            .pitch(if (model.active) 40.0 else 0.0).padding(overlayInsets()).build())
+            .pitch(if (model.active) model.followPitch else 0.0)
+            .padding(if (model.active) followInsets() else overlayInsets()).build())
     }
     private fun zoom(delta: Double) {
+        // While following, zoom changes the remembered preference instead of breaking the follow.
+        if (model.active && model.following) {
+            model.adjustZoomOffset(delta)
+            return
+        }
         cameraSerial++
         model.userMovedMap()
         map.mapboxMap.setCamera(CameraOptions.Builder()
@@ -524,6 +668,26 @@ class MainActivity : ComponentActivity() {
         var bottomHeight by remember { mutableIntStateOf(0) }
         val density = LocalDensity.current
         val bottomDp = with(density) { bottomHeight.toDp() }
+        var handledEditorRequest by rememberSaveable { mutableLongStateOf(0L) }
+        // Day or night map; checked every minute so it changes at sunset and sunrise.
+        LaunchedEffect(model.mapTheme) {
+            while (true) {
+                val here = model.currentPoint
+                loadMapStyle(when (model.mapTheme) {
+                    MapTheme.DAY -> false
+                    MapTheme.NIGHT -> true
+                    MapTheme.AUTO -> SunClock.isNight(here?.latitude() ?: 59.33, here?.longitude() ?: 18.07,
+                        System.currentTimeMillis())
+                })
+                delay(60_000)
+            }
+        }
+        LaunchedEffect(model.editorRequest) {
+            if (model.editorRequest != handledEditorRequest) {
+                handledEditorRequest = model.editorRequest
+                if (!model.active) editing = true
+            }
+        }
         LaunchedEffect(model.active, styleReady, screenVisible) {
             if (model.active) {
                 editing = false
@@ -551,7 +715,10 @@ class MainActivity : ComponentActivity() {
             if (styleReady && screenVisible) drawManeuverArrow()
         }
         LaunchedEffect(model.destination, model.fromAddress, model.fromGps, styleReady, screenVisible) {
-            if (styleReady && screenVisible) drawMarkers()
+            if (styleReady && screenVisible) {
+                drawMarkers()
+                highlightDestinationBuilding()
+            }
         }
         LaunchedEffect(model.cameraCommand, styleReady, screenVisible) {
             if (styleReady && screenVisible && model.cameraCommand > 0) {
@@ -667,6 +834,15 @@ class MainActivity : ComponentActivity() {
                             Text("Ready to ride", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             Text("Choose a destination above", fontSize = 13.sp, color = Color(0xFFCED6DE))
                         }
+                        model.nextDestination?.let { next ->
+                            Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Next: ${next.streetAddress}", Modifier.weight(1f), fontSize = 13.sp,
+                                    color = Color(0xFFCED6DE), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                TextButton(onClick = model::goToNext, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text("Go now", color = Color(0xFF8CC4FF), fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                         if (!model.active && model.routes.size > 1) {
                             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -710,6 +886,25 @@ class MainActivity : ComponentActivity() {
                 AddressEditor(onFind = { close(); model.findRoutes() }, onClose = close)
             }
         }
+        model.pendingExternal?.let { next ->
+            AlertDialog(onDismissRequest = model::dismissPending,
+                title = { Text("New address") },
+                text = {
+                    Column {
+                        Text(next.streetAddress, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        if (next.locality.isNotBlank()) Text(next.locality, color = Muted)
+                        Text("You're still navigating. Go there now, or after this stop?",
+                            Modifier.padding(top = 10.dp))
+                    }
+                },
+                confirmButton = { TextButton(onClick = model::switchToPending) { Text("Go now") } },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = model::dismissPending) { Text("Ignore", color = Muted) }
+                        TextButton(onClick = model::queuePending) { Text("After this stop") }
+                    }
+                })
+        }
         if (more) {
             ModalBottomSheet(onDismissRequest = { more = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -721,7 +916,8 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun MapControlsSheet(close: () -> Unit) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 20.dp),
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp).padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Map", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -748,6 +944,21 @@ class MainActivity : ComponentActivity() {
                 ControlTile("Zoom out", null, Control.MINUS, Modifier.weight(1f)) { zoom(-1.0) }
                 ControlTile("Zoom in", null, Control.PLUS, Modifier.weight(1f)) { zoom(1.0) }
             }
+            if (model.active && model.following) Text(
+                "Zoom is remembered for your next rides.", fontSize = 12.sp, color = Muted)
+            Text("Map style", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted,
+                modifier = Modifier.padding(top = 4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MapTheme.entries.forEach { theme ->
+                    ControlTile(when (theme) {
+                        MapTheme.AUTO -> "Auto"
+                        MapTheme.DAY -> "Day"
+                        MapTheme.NIGHT -> "Night"
+                    }, if (theme == MapTheme.AUTO) "Sunset" else null, null, Modifier.weight(1f),
+                        selected = model.mapTheme == theme) { model.chooseMapTheme(theme) }
+                }
+            }
+            OfflineMapCard()
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
             if (model.active) ControlTile("Repeat turn",
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
@@ -773,7 +984,41 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ControlTile(title: String, subtitle: String?, icon: Control, modifier: Modifier = Modifier,
+    private fun OfflineMapCard() {
+        val state = model.offlineState
+        Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp)) {
+                Text("Offline map · Stockholm", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(when (state) {
+                    OfflineState.Checking -> "Checking…"
+                    OfflineState.NotDownloaded ->
+                        "Keeps the map and rerouting working in tunnels and weak signal. Downloads on Wi-Fi."
+                    is OfflineState.Downloading -> "Downloading… ${state.percent}% · waits for Wi-Fi"
+                    is OfflineState.Ready -> if (state.complete) "Saved on this phone · ${state.megabytes} MB"
+                        else "Partly saved · ${state.megabytes} MB"
+                    is OfflineState.Failed -> "Download stopped: ${state.message}"
+                }, fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
+                if (state is OfflineState.Downloading) LinearProgressIndicator(
+                    progress = { state.percent / 100f }, color = Blue,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (state) {
+                        OfflineState.Checking -> {}
+                        is OfflineState.Downloading -> OutlinedButton(onClick = model::cancelOfflineMap) { Text("Cancel") }
+                        is OfflineState.Ready -> {
+                            OutlinedButton(onClick = model::downloadOfflineMap) { Text("Update", color = Blue) }
+                            TextButton(onClick = model::removeOfflineMap) { Text("Remove", color = EndRed) }
+                        }
+                        else -> Button(onClick = model::downloadOfflineMap,
+                            colors = ButtonDefaults.buttonColors(containerColor = Blue)) { Text("Download") }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ControlTile(title: String, subtitle: String?, icon: Control?, modifier: Modifier = Modifier,
                             selected: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
         val content = when {
             !enabled -> Color(0xFFA9B3BD)
@@ -783,8 +1028,8 @@ class MainActivity : ComponentActivity() {
         Surface(onClick = onClick, enabled = enabled, modifier = modifier.height(64.dp),
             shape = RoundedCornerShape(16.dp), color = if (selected) Blue else FieldGrey, contentColor = content) {
             Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                ControlGlyph(icon, content, 20.dp)
-                Column(Modifier.padding(start = 12.dp)) {
+                if (icon != null) ControlGlyph(icon, content, 20.dp)
+                Column(Modifier.padding(start = if (icon != null) 12.dp else 0.dp)) {
                     Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     if (subtitle != null) Text(subtitle, fontSize = 12.sp, maxLines = 1,
                         color = if (selected) Color(0xFFDCEBFF) else if (enabled) Muted else content)
@@ -832,6 +1077,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
+                if (field == AddressField.TO && !chosen && query.length < 3) {
+                    Suggestion(Control.PASTE, "Paste address", "From an order, a message or a map link", Blue) {
+                        pasteDestination(onClose)
+                    }
+                }
                 if (field == AddressField.FROM && !model.fromGps) {
                     Suggestion(Control.LOCATION, "Your location", "Start from GPS", Blue) {
                         model.useGps()
@@ -878,6 +1128,29 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /** Uses copied text: a map link or coordinates go straight to routing, an address is searched. */
+    private fun pasteDestination(closeEditor: () -> Unit) {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+            ?.coerceToText(this)?.toString()?.trim()
+        val parsed = text?.let { ExternalDestinationParser.parse(it) }
+        when {
+            text.isNullOrBlank() -> toast("Copy an address first, then tap Paste.")
+            ExternalDestinationParser.shortLink(text) != null || parsed is ExternalDestination.Coordinates -> {
+                closeEditor()
+                model.openExternal(text)
+            }
+            parsed is ExternalDestination.Query -> {
+                model.editTo(parsed.text)
+                model.search(AddressField.TO)
+            }
+            else -> toast("No address found in the copied text.")
+        }
+    }
+
+    private fun toast(message: String) =
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
 
     @Composable
     private fun AddressBox(field: AddressField, focus: FocusRequester, onFocused: () -> Unit) {
@@ -991,6 +1264,12 @@ class MainActivity : ComponentActivity() {
                         style = Stroke(stroke, cap = StrokeCap.Round))
                     line(.5f, .76f, .5f, .96f)
                 }
+                Control.PASTE -> {
+                    drawRoundRect(color, Offset(w * .2f, h * .14f), Size(w * .6f, h * .8f),
+                        androidx.compose.ui.geometry.CornerRadius(w * .08f), style = Stroke(stroke))
+                    line(.38f, .1f, .62f, .1f)
+                    line(.36f, .45f, .64f, .45f); line(.36f, .66f, .58f, .66f)
+                }
                 Control.PLUS -> {
                     line(.15f, .5f, .85f, .5f); line(.5f, .15f, .5f, .85f)
                 }
@@ -1049,9 +1328,11 @@ private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Express
     stop { literal(22.0); literal(atZoom22) }
 }
 
-private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT }
+private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE }
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
+private const val DETAILS_SOURCE = "rider-street-details"
+private const val BUILDING_SOURCE = "rider-destination-building-source"
 private val Muted = Color(0xFF6B7783)
 private val FieldGrey = Color(0xFFF1F4F7)
 private val StartGreen = Color(0xFF237A4A)
