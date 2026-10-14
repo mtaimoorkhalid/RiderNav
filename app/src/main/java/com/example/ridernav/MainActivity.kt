@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
     private var nightMap: Boolean? = null
     private var idleWatch: Cancelable? = null
     private var highlightedFor: Point? = null
+    private var pasteWhenFocused = false
 
     private val positionListener = OnIndicatorPositionChangedListener { point ->
         renderedPoint = point
@@ -288,6 +289,20 @@ class MainActivity : ComponentActivity() {
         return runCatching { enterPictureInPictureMode(floatingWindowParams()) }.getOrDefault(false)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pasteWhenFocused) pasteAndGo()
+    }
+
+    /** Paste & go: routes to the copied address or map link and starts navigating when the route is ready. */
+    private fun pasteAndGo() {
+        pasteWhenFocused = false
+        val text = getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        if (text.isNullOrBlank()) toast("Copy an address first, then tap Paste & go.")
+        else model.openExternal(text, startWhenReady = true)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -296,12 +311,21 @@ class MainActivity : ComponentActivity() {
 
     /** An address opened or shared from another app: "Open in maps", a map link or plain text. */
     private fun handleIncoming(intent: Intent?) {
+        if (intent?.action == ACTION_PASTE_AND_GO) {
+            // Android only lets the app read the clipboard once its window has focus.
+            pasteWhenFocused = true
+            if (hasWindowFocus()) pasteAndGo()
+            return
+        }
         val shared = when (intent?.action) {
             Intent.ACTION_VIEW -> intent.dataString
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
             else -> null
         }
-        if (!shared.isNullOrBlank()) model.openExternal(shared)
+        if (shared.isNullOrBlank()) return
+        val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        if (debuggable && intent?.getBooleanExtra("ridernav.practice", false) == true) model.practiceTo(shared)
+        else model.openExternal(shared)
     }
 
     /** Loads the day or night map with RiderNav's own layers, then rebuilds what is drawn on it. */
@@ -792,6 +816,10 @@ class MainActivity : ComponentActivity() {
                 if (inPip) {
                     // Floating window: only the map and a compact next-turn strip.
                     LaunchedEffect(Unit) { bottomHeight = 0 }
+                    DisposableEffect(Unit) {
+                        map.compass.updateSettings { enabled = false }
+                        onDispose { map.compass.updateSettings { enabled = true } }
+                    }
                     if (model.active) Surface(Modifier.fillMaxWidth().align(Alignment.TopStart)
                         .onSizeChanged { topHeight = it.height },
                         color = Color.White, contentColor = Ink, shadowElevation = 2.dp) {
@@ -887,6 +915,8 @@ class MainActivity : ComponentActivity() {
                                     else model.chosenRoute?.let { routeSummary(it) }.orEmpty()
                                     if (summary.isNotBlank()) Text(summary, fontSize = 13.sp,
                                         color = Color(0xFFCED6DE), modifier = Modifier.padding(top = 1.dp))
+                                    if (model.practicing) Text("Practice ride · simulated GPS", fontSize = 12.sp,
+                                        color = Amber, fontWeight = FontWeight.SemiBold)
                                 }
                                 if (model.active) Button(onClick = { model.stop() },
                                     modifier = Modifier.height(36.dp),
@@ -936,7 +966,13 @@ class MainActivity : ComponentActivity() {
                                     colors = ButtonDefaults.buttonColors(containerColor = Blue)) {
                                     Text(if (model.routing) "Finding route…" else "Find route")
                                 }
-                                TextButton(onClick = { editing = true }) { Text("Edit", color = Color.White) }
+                                if (model.canStart) TextButton(onClick = model::startPractice,
+                                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text("Practice", color = Amber)
+                                }
+                                TextButton(onClick = { editing = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text("Edit", color = Color.White)
+                                }
                             }
                         }
                     }
@@ -1031,11 +1067,22 @@ class MainActivity : ComponentActivity() {
                 Control.REPEAT, Modifier.fillMaxWidth(), enabled = model.voiceEnabled) {
                 model.repeatInstruction(); close()
             }
+            if (model.practicing) {
+                Text("Practice speed", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1.0, 2.0, 4.0).forEach { speed ->
+                        ControlTile("${speed.toInt()}×", if (speed == 1.0) "Real speed" else null, null,
+                            Modifier.weight(1f), selected = model.practiceSpeed == speed) {
+                            model.choosePracticeSpeed(speed)
+                        }
+                    }
+                }
+            }
             if (model.active) {
                 Button(onClick = { model.stop(); close() }, modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF5A50), contentColor = Color.White)) {
-                    Text("Stop navigation", fontWeight = FontWeight.Bold)
+                    Text(if (model.practicing) "End practice ride" else "Stop navigation", fontWeight = FontWeight.Bold)
                 }
             } else if (model.destination != null) {
                 OutlinedButton(onClick = { model.clearRoute(); close() }, modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -1397,6 +1444,8 @@ private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Express
 private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE }
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
+private val Amber = Color(0xFFFFC46B)
+const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private val Muted = Color(0xFF6B7783)

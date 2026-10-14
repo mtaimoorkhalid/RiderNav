@@ -1,3 +1,6 @@
+// The practice ride uses Mapbox's route replay, which Mapbox marks as a preview API.
+@file:OptIn(com.mapbox.navigation.base.ExperimentalPreviewMapboxNavigationAPI::class)
+
 package com.example.ridernav
 
 import android.Manifest
@@ -20,6 +23,9 @@ import com.mapbox.navigation.base.trip.model.RouteProgress
 import com.mapbox.navigation.base.trip.model.RouteProgressState
 import com.mapbox.navigation.core.MapboxNavigationProvider
 import com.mapbox.navigation.core.directions.session.RoutesObserver
+import com.mapbox.navigation.core.replay.route.ReplayRouteOptions
+import com.mapbox.navigation.core.replay.route.ReplayRouteSession
+import com.mapbox.navigation.core.replay.route.ReplayRouteSessionOptions
 import com.mapbox.navigation.core.trip.session.LocationMatcherResult
 import com.mapbox.navigation.core.trip.session.LocationObserver
 import com.mapbox.navigation.core.trip.session.RouteProgressObserver
@@ -66,6 +72,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
     private val offline = OfflineMaps(navigation) { offlineState = it }
     private var autoRoutePending = false
+    private var autoStartPending = false
+    private var practiceOnStart = false
+    private var replaySession: ReplayRouteSession? = null
     private var smoothedSpeed = 0.0
     private var searchJob: Job? = null
     private var searchSerial = 0L
@@ -124,6 +133,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     /** Bumped to ask the screen to open the address editor, e.g. to pick from shared-address matches. */
     var editorRequest by mutableStateOf(0L)
+        private set
+    /** A practice ride: the route is ridden by simulated GPS, to test the app at home. */
+    var practicing by mutableStateOf(false)
+        private set
+    var practiceSpeed by mutableStateOf(1.0)
         private set
     var voiceStatus by mutableStateOf("Preparing voice…")
         private set
@@ -230,7 +244,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         locationRevision++
         if (autoRoutePending && destination != null && !routing) {
             autoRoutePending = false
-            findRoutes()
+            findRoutes(startWhenReady = autoStartPending)
         }
     }
 
@@ -238,7 +252,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
      * Takes a link or text from another app (geo:, Google Maps, Waze, a shared address) and
      * routes there from GPS. During a ride the rider chooses: switch now, or go there next.
      */
-    fun openExternal(raw: String) {
+    fun openExternal(raw: String, startWhenReady: Boolean = false) {
         if (closed) return
         status = "Reading shared address…"
         scope.launch {
@@ -246,12 +260,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 val text = ExternalDestinationParser.shortLink(raw)?.let { addresses.expandLink(it) } ?: raw
                 when (val parsed = ExternalDestinationParser.parse(text)) {
                     null -> status = "Couldn't find an address in what was shared."
-                    is ExternalDestination.Coordinates -> deliver(addressAt(parsed))
+                    is ExternalDestination.Coordinates -> deliver(addressAt(parsed), startWhenReady)
                     is ExternalDestination.Query -> {
                         val matches = addresses.search(parsed.text, currentPoint)
                         val best = matches.firstOrNull()
                         when {
-                            best != null && (best.confident || active) -> deliver(best)
+                            best != null && (best.confident || active) -> deliver(best, startWhenReady)
                             else -> {
                                 // Not sure which address was meant: let the rider pick.
                                 useGps()
@@ -283,11 +297,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         return RiderAddress(name, nearest?.locality.orEmpty(), nearest?.fullAddress ?: name, routeTo, pin)
     }
 
-    private fun deliver(address: RiderAddress) {
-        if (active) pendingExternal = address else goTo(address)
+    private fun deliver(address: RiderAddress, startWhenReady: Boolean = false) {
+        if (active) pendingExternal = address else goTo(address, startWhenReady)
     }
 
-    private fun goTo(address: RiderAddress) {
+    private fun goTo(address: RiderAddress, startWhenReady: Boolean = false) {
         dismissSearch()
         fromGps = true
         fromQuery = ""
@@ -296,8 +310,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         destination = address
         toQuery = address.fullAddress
         rememberAddress(address)
-        if (currentPoint != null) findRoutes() else {
+        if (currentPoint != null) findRoutes(startWhenReady) else {
             autoRoutePending = true
+            autoStartPending = startWhenReady
             status = "Waiting for GPS to plan the route…"
         }
     }
@@ -484,7 +499,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                     selectedIndex = 0
                     routeRevision++
                     status = "Choose a route, then tap Start navigation."
-                    if (startWhenReady) beginGuidance()
+                    if (startWhenReady) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
                 }
             },
             onError = { message ->
@@ -529,8 +544,22 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun beginGuidance() {
-        if (closed || active || !hasLocationPermission()) return
+    /** Rides the chosen route with simulated GPS: turns, voice, camera and arrival all run as normal. */
+    /** Debug builds only: route to a test address and practice-ride it, so rides can be checked from a PC. */
+    fun practiceTo(raw: String) {
+        practiceOnStart = true
+        openExternal(raw, startWhenReady = true)
+    }
+    fun startPractice() {
+        if (canStart) beginGuidance(practice = true)
+    }
+    fun choosePracticeSpeed(speed: Double) {
+        practiceSpeed = speed
+        if (practicing) navigation.mapboxReplayer.playbackSpeed(speed)
+    }
+
+    private fun beginGuidance(practice: Boolean = false) {
+        if (closed || active || (!practice && !hasLocationPermission())) return
         val route = chosenRoute ?: return
         arrivalQueued = false
         lastSpokenKey = ""
@@ -543,12 +572,29 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
         try {
             navigation.setNavigationRoutes(listOf(route))
-            navigation.startTripSession()
-            if (voiceEnabled) voice.speak("Starting cycling navigation to ${destination?.streetAddress.orEmpty()}.")
+            if (practice) {
+                practicing = true
+                // The session starts a simulated trip and rides the route at bike speeds.
+                replaySession = ReplayRouteSession().also { session ->
+                    session.setOptions(ReplayRouteSessionOptions.Builder()
+                        .locationResetEnabled(false)
+                        .replayRouteOptions(ReplayRouteOptions.Builder()
+                            .maxSpeedMps(6.5)
+                            .turnSpeedMps(3.0)
+                            .uTurnSpeedMps(1.5)
+                            .build())
+                        .build())
+                    session.onAttached(navigation)
+                }
+                navigation.mapboxReplayer.playbackSpeed(practiceSpeed)
+            } else navigation.startTripSession()
+            if (voiceEnabled) voice.speak(if (practice) "Starting practice ride."
+                else "Starting cycling navigation to ${destination?.streetAddress.orEmpty()}.")
             cameraCommand++
         } catch (error: Exception) {
             active = false
             following = false
+            endPractice()
             navigation.stopTripSession()
             navigation.setNavigationRoutes(emptyList())
             status = "Could not start navigation: ${error.message ?: "check location permission"}"
@@ -620,6 +666,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         latestProgress = null
         voice.stop()
         if (arrived && voiceEnabled) voice.speak("You have arrived at ${destination?.streetAddress.orEmpty()}.")
+        endPractice()
         navigation.stopTripSession()
         navigation.setNavigationRoutes(emptyList())
         status = if (arrived) "You have arrived." else "Navigation stopped."
@@ -629,6 +676,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             nextDestination = null
             goTo(next)
         }
+    }
+    private fun endPractice() {
+        replaySession?.onDetached(navigation)
+        replaySession = null
+        if (practicing) {
+            navigation.mapboxReplayer.stop()
+            navigation.mapboxReplayer.clearEvents()
+        }
+        practicing = false
     }
     fun toggleVoice() {
         voiceEnabled = !voiceEnabled
@@ -670,6 +726,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         dismissSearch()
         invalidatePreview()
         autoRoutePending = false
+        autoStartPending = false
         nextDestination = null
         status = "Enter a destination, then find cycling routes."
         guidance = RiderGuidance()
@@ -687,6 +744,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.unregisterRouteProgressObserver(progressObserver)
         navigation.unregisterRoutesObserver(routesObserver)
         navigation.unregisterVoiceInstructionsObserver(voiceObserver)
+        endPractice()
         navigation.stopTripSession()
         MapboxNavigationProvider.destroy()
         voice.close()

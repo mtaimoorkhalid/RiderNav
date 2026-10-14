@@ -85,6 +85,11 @@
                 <data android:host="ul.waze.com" />
             </intent-filter>
 
+            <!-- Long-press the app icon: Paste & go -->
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
             <!-- "Share" an address or link to RiderNav -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -92,6 +97,18 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+
+        <!-- Quick Settings tile: Paste & go -->
+        <service
+            android:name=".PasteAndGoTile"
+            android:exported="true"
+            android:icon="@drawable/ic_paste_and_go"
+            android:label="@string/paste_and_go"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

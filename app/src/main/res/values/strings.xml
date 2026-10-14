@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">RiderNav</string>
+    <string name="paste_and_go">Paste &amp; go</string>
+    <string name="paste_and_go_long">Navigate to copied address</string>
 </resources>
