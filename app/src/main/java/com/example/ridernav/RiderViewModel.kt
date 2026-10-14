@@ -138,9 +138,10 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
     var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
         private set
-    /** How many closed-path spots the rider has marked (they expire after a week). */
-    var closedCount by mutableStateOf(closures.count)
+    /** Paths the rider marked closed (each expires after a week unless reopened earlier). */
+    var closedList by mutableStateOf(closures.list())
         private set
+    val closedCount: Int get() = closedList.size
     /** Looking for a way around a closed path. */
     var avoiding by mutableStateOf(false)
         private set
@@ -215,6 +216,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val here = Point.fromLngLat(location.longitude, location.latitude)
             currentPoint = here
             locationRevision++
+            noteRiddenThrough(here)
             // Gloves-friendly: after looking around, the map follows again once the rider has
             // moved far enough. Every new touch restarts the distance, so browsing isn't interrupted.
             val anchor = freeLookAnchor
@@ -273,6 +275,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (active || closed) return
         currentPoint = point
         locationRevision++
+        noteRiddenThrough(point)
         if (autoRoutePending && destination != null && !routing) {
             autoRoutePending = false
             findRoutes(startWhenReady = autoStartPending)
@@ -573,20 +576,40 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun blocked(route: NavigationRoute): Boolean = closures.blocks(routeLine(route))
 
-    /** Tries routes forced through points to the left and right of the closure; keeps the fastest clear one. */
+    /**
+     * Tries routes forced through points to the left and right of the closure and keeps the
+     * fastest clear one. If every detour runs into another closure, a second round also goes
+     * around that one.
+     */
     private suspend fun detour(origin: Point, target: RiderAddress, through: NavigationRoute): List<NavigationRoute> {
-        val line = routeLine(through)
-        val hit = closures.firstHit(line) ?: return listOf(through)
-        val heading = RouteGeometry.bearingNear(hit, line)
-        val vias = listOf(120.0, 250.0, 450.0).flatMap { meters ->
-            listOf(-90.0, 90.0).map { side -> RouteGeometry.offset(hit, heading + side, meters) }
+        val firstRound = detoursAround(origin, target, through, keep = emptyList(),
+            distances = listOf(100.0, 200.0, 350.0, 550.0))
+        firstRound.filter { !blocked(it.first) }.minByOrNull { it.first.directionsRoute.duration() }
+            ?.let { return listOf(it.first) }
+        val secondRound = firstRound.sortedBy { it.first.directionsRoute.duration() }.take(3).flatMap { (route, vias) ->
+            detoursAround(origin, target, route, keep = vias, distances = listOf(150.0, 300.0))
         }
-        val found = coroutineScope {
-            vias.map { via ->
-                async { runCatching { planner.routes(origin, target.point, target.streetAddress, via) }.getOrDefault(emptyList()) }
+        return secondRound.map { it.first }.filter { !blocked(it) }
+            .minByOrNull { it.directionsRoute.duration() }?.let { listOf(it) }.orEmpty()
+    }
+
+    /** Routes via points beside the first closure on [through], plus any [keep] vias; each with its vias. */
+    private suspend fun detoursAround(origin: Point, target: RiderAddress, through: NavigationRoute,
+                                      keep: List<Point>, distances: List<Double>): List<Pair<NavigationRoute, List<Point>>> {
+        val line = routeLine(through)
+        val hit = closures.firstHit(line) ?: return emptyList()
+        val heading = RouteGeometry.bearingNear(hit, line)
+        val options = distances.flatMap { meters ->
+            listOf(-90.0, 90.0).map { side -> RouteGeometry.offset(hit, heading + side, meters) }
+        }.map { via -> (keep + via).sortedBy { RouteGeometry.distanceMeters(origin, it) } }
+        return coroutineScope {
+            options.map { vias ->
+                async {
+                    runCatching { planner.routes(origin, target.point, target.streetAddress, vias) }
+                        .getOrDefault(emptyList()).map { it to vias }
+                }
             }.awaitAll()
-        }.flatten().filter { !blocked(it) }
-        return found.sortedBy { it.directionsRoute.duration() }.take(1)
+        }.flatten()
     }
 
     /** "Path closed ahead": marks the next stretch of the route as closed and finds a way around it. */
@@ -601,17 +624,43 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             status = "Nothing ahead on the route to mark as closed."
             return
         }
-        closures.add(ahead)
+        val leg = progress.currentLegProgress
+        val name = listOfNotNull(leg?.currentStepProgress?.step?.name(), leg?.upcomingStep?.name())
+            .firstOrNull { it.isNotBlank() }
+        closures.add(ahead, name ?: "Unnamed path")
         saveClosures()
         avoidClosures(announce = true)
     }
 
-    private fun avoidClosures(announce: Boolean) {
+    /** The rider says a marked path is open again: stop avoiding it, and look for a shorter way. */
+    fun reopenClosure(id: Long) {
+        closures.remove(id)
+        saveClosures()
+        if (active) avoidClosures(announce = false, working = "Checking for a shorter route\u2026",
+            found = "Route updated now that the path is open.")
+        else status = "Path marked open again."
+    }
+
+    /** Riding through a marked closure proves it is open, so it stops being avoided. */
+    private fun noteRiddenThrough(here: Point) {
+        // A practice ride follows the route blindly, closures included, so it proves nothing.
+        if (closedList.isEmpty() || practicing) return
+        val reopened = closures.noteRiderAt(here)
+        if (reopened.isEmpty()) return
+        saveClosures()
+        status = "You rode through ${reopened.first().label}, so it is open again and no longer avoided."
+    }
+
+    private fun avoidClosures(
+        announce: Boolean,
+        working: String = "Finding a way around the closed path\u2026",
+        found: String = "New route around the closed path."
+    ) {
         val here = currentPoint ?: return
         val target = destination ?: return
         avoiding = true
         lastAvoidAt = System.currentTimeMillis()
-        status = "Finding a way around the closed path\u2026"
+        status = working
         if (announce && voiceEnabled) voice.speak("Finding a way around.")
         scope.launch {
             try {
@@ -621,8 +670,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 if (!active || closed) return@launch
                 if (result.isNotEmpty()) {
                     navigation.setNavigationRoutes(result)
-                    status = "New route around the closed path."
-                    if (voiceEnabled) voice.speak("New route found.")
+                    status = found
+                    if (announce && voiceEnabled) voice.speak("New route found.")
                 } else status = "No way around found nearby. Keep riding and tap again if needed."
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -636,7 +685,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveClosures() {
         prefs.edit().putString("closedPaths", closures.toJson()).apply()
-        closedCount = closures.count
+        closedList = closures.list()
     }
     fun clearClosedPaths() {
         closures.clear()

@@ -70,6 +70,7 @@ import com.mapbox.android.gestures.MoveGestureDetector
 import com.mapbox.android.gestures.RotateGestureDetector
 import com.mapbox.android.gestures.StandardScaleGestureDetector
 import com.mapbox.common.Cancelable
+import com.mapbox.geojson.Feature
 import com.mapbox.geojson.FeatureCollection
 import com.mapbox.geojson.LineString
 import com.mapbox.geojson.MultiPolygon
@@ -115,6 +116,7 @@ import com.mapbox.maps.plugin.annotation.generated.createCircleAnnotationManager
 import com.mapbox.maps.plugin.annotation.generated.createPolylineAnnotationManager
 import com.mapbox.maps.plugin.attribution.attribution
 import com.mapbox.maps.plugin.compass.compass
+import com.mapbox.maps.plugin.gestures.OnMapClickListener
 import com.mapbox.maps.plugin.gestures.OnMoveListener
 import com.mapbox.maps.plugin.gestures.OnRotateListener
 import com.mapbox.maps.plugin.gestures.OnScaleListener
@@ -200,6 +202,22 @@ class MainActivity : ComponentActivity() {
         renderedBearing = bearing
         if (model.active && model.following && screenVisible) followRenderedPosition()
     }
+    /** A closed path the rider tapped on the map, waiting for "open again?". */
+    private var tappedClosure by mutableStateOf<ClosedPaths.Closure?>(null)
+    private val mapClickListener = OnMapClickListener { point ->
+        if (!styleReady || model.closedList.isEmpty()) return@OnMapClickListener false
+        val pixel = map.mapboxMap.pixelForCoordinate(point)
+        val reach = 14.0 * resources.displayMetrics.density
+        map.mapboxMap.queryRenderedFeatures(
+            RenderedQueryGeometry(ScreenBox(ScreenCoordinate(pixel.x - reach, pixel.y - reach),
+                ScreenCoordinate(pixel.x + reach, pixel.y + reach))),
+            RenderedQueryOptions(listOf(CLOSURES_LAYER), null)
+        ) { result ->
+            val id = result.value?.firstOrNull()?.queriedFeature?.feature?.getNumberProperty("id")?.toLong()
+            tappedClosure = model.closedList.firstOrNull { it.id == id }
+        }
+        false
+    }
     private val moveListener = object : OnMoveListener {
         override fun onMoveBegin(detector: MoveGestureDetector) {
             cameraSerial++
@@ -272,6 +290,7 @@ class MainActivity : ComponentActivity() {
         map.gestures.addOnMoveListener(moveListener)
         map.gestures.addOnScaleListener(scaleListener)
         map.gestures.addOnRotateListener(rotateListener)
+        map.gestures.addOnMapClickListener(mapClickListener)
         idleWatch = map.mapboxMap.subscribeMapIdle { highlightDestinationBuilding() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -348,6 +367,10 @@ class MainActivity : ComponentActivity() {
         val debuggable = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_PATH_CLOSED") {
             model.reportPathClosed()
+            return
+        }
+        if (debuggable && intent?.action == "com.example.ridernav.DEBUG_REOPEN_ALL") {
+            model.clearClosedPaths()
             return
         }
         if (intent?.action == ACTION_PASTE_AND_GO) {
@@ -444,6 +467,21 @@ class MainActivity : ComponentActivity() {
                 lineColor("#D63C39")
                 lineWidth(2.0)
             })
+            // Paths marked closed: red dashes. Tap one to mark it open again.
+            loadedStyle.addSource(geoJsonSource(CLOSURES_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            addUnderLabels(lineLayer(CLOSURES_LAYER, CLOSURES_SOURCE) {
+                lineColor("#D63C39")
+                lineCap(LineCap.ROUND)
+                lineDasharray(listOf(1.2, 1.4))
+                lineWidth(Expression.interpolate {
+                    linear()
+                    zoom()
+                    stop { literal(12.0); literal(2.5) }
+                    stop { literal(17.0); literal(6.0) }
+                })
+            })
             // Separate cycle tracks, the way the Foodora map shows them.
             addUnderLabels(lineLayer("rider-cycle-tracks", DETAILS_SOURCE) {
                 sourceLayer("road")
@@ -509,6 +547,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun drawClosures() {
+        val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(CLOSURES_SOURCE) ?: return
+        source.featureCollection(FeatureCollection.fromFeatures(model.closedList.map { closure ->
+            val points = if (closure.points.size >= 2) closure.points else closure.points + closure.points
+            Feature.fromGeometry(LineString.fromLngLats(points)).apply { addNumberProperty("id", closure.id) }
+        }))
+    }
+
     /** Fills the destination's building in red once it is on screen. */
     private fun highlightDestinationBuilding() {
         if (!styleReady) return
@@ -567,6 +613,7 @@ class MainActivity : ComponentActivity() {
         map.gestures.removeOnMoveListener(moveListener)
         map.gestures.removeOnScaleListener(scaleListener)
         map.gestures.removeOnRotateListener(rotateListener)
+        map.gestures.removeOnMapClickListener(mapClickListener)
         map.location.removeOnIndicatorPositionChangedListener(positionListener)
         map.location.removeOnIndicatorBearingChangedListener(bearingListener)
         routeArrowApi.clearArrows()
@@ -910,6 +957,9 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(model.active) {
             if (styleReady && screenVisible) drawRoute()
         }
+        LaunchedEffect(model.closedList, styleReady) {
+            if (styleReady) drawClosures()
+        }
         LaunchedEffect(model.destination, model.fromAddress, model.fromGps, styleReady, screenVisible) {
             if (styleReady && screenVisible) {
                 drawMarkers()
@@ -1126,6 +1176,22 @@ class MainActivity : ComponentActivity() {
                 AddressEditor(onFind = { close(); model.findRoutes() }, onClose = close)
             }
         }
+        if (!inPip) tappedClosure?.let { closure ->
+            AlertDialog(onDismissRequest = { tappedClosure = null },
+                title = { Text("Path marked closed") },
+                text = {
+                    Column {
+                        Text(closure.label, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text("Marked ${timeAgo(closure.createdAt)}. RiderNav routes around it until " +
+                            "${daysLeft(closure.expiresAt)}.", color = Muted, modifier = Modifier.padding(top = 4.dp))
+                        Text("Is it open again?", Modifier.padding(top = 10.dp))
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { model.reopenClosure(closure.id); tappedClosure = null }) { Text("It's open") }
+                },
+                dismissButton = { TextButton(onClick = { tappedClosure = null }) { Text("Still closed", color = Muted) } })
+        }
         if (!inPip) model.pendingExternal?.let { next ->
             AlertDialog(onDismissRequest = model::dismissPending,
                 title = { Text("New address") },
@@ -1232,10 +1298,31 @@ class MainActivity : ComponentActivity() {
                         Control.OVERVIEW, Modifier.fillMaxWidth()) { model.switchRoute(index); close() }
                 }
             }
-            if (model.closedCount > 0) Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Closed paths marked: ${model.closedCount} spots, kept for 7 days",
-                    Modifier.weight(1f), fontSize = 12.sp, color = Muted)
-                TextButton(onClick = model::clearClosedPaths) { Text("Clear", color = EndRed) }
+            if (model.closedList.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Closed paths", Modifier.weight(1f), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        color = Muted)
+                    if (model.closedList.size > 1) TextButton(onClick = model::clearClosedPaths) {
+                        Text("All open", color = Blue)
+                    }
+                }
+                model.closedList.sortedByDescending { it.createdAt }.forEach { closure ->
+                    Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            ControlGlyph(Control.CLOSED, EndRed, 20.dp)
+                            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                                Text(closure.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Marked ${timeAgo(closure.createdAt)} \u00b7 avoided until ${daysLeft(closure.expiresAt)}",
+                                    fontSize = 12.sp, color = Muted)
+                            }
+                            TextButton(onClick = { model.reopenClosure(closure.id) }) { Text("It's open", color = Blue) }
+                        }
+                    }
+                }
+                Text("Riding through a closed path marks it open automatically. Tap a red dashed path on the map to reopen it.",
+                    fontSize = 12.sp, color = Muted)
             }
             if (model.practicing) {
                 Text("Practice speed", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
@@ -1620,6 +1707,21 @@ class MainActivity : ComponentActivity() {
 
 }
 
+/** "5 min ago", "3 h ago", "2 days ago". */
+private fun timeAgo(millis: Long): String {
+    val minutes = (System.currentTimeMillis() - millis) / 60_000
+    return when {
+        minutes < 1 -> "just now"
+        minutes < 60 -> "$minutes min ago"
+        minutes < 48 * 60 -> "${minutes / 60} h ago"
+        else -> "${minutes / (24 * 60)} days ago"
+    }
+}
+
+/** The weekday and date a closure expires, like "Wed 21 Oct". */
+private fun daysLeft(expiresAt: Long): String =
+    java.text.SimpleDateFormat("EEE d MMM", Locale.UK).format(java.util.Date(expiresAt))
+
 /** Route line width by zoom: at 10, 14, 17 and 20. */
 private fun lineWidth(z10: Double, z14: Double, z17: Double, z20: Double): Expression = Expression.interpolate {
     exponential { literal(1.5) }
@@ -1658,6 +1760,8 @@ private val Amber = Color(0xFFFFC46B)
 const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
+private const val CLOSURES_SOURCE = "rider-closures-source"
+private const val CLOSURES_LAYER = "rider-closures"
 private val Muted = Color(0xFF6B7783)
 private val FieldGrey = Color(0xFFF1F4F7)
 private val StartGreen = Color(0xFF237A4A)

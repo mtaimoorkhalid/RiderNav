@@ -93,6 +93,7 @@
             <!-- Debug builds: lets a PC press "Path closed ahead" during a practice ride -->
             <intent-filter>
                 <action android:name="com.example.ridernav.DEBUG_PATH_CLOSED" />
+                <action android:name="com.example.ridernav.DEBUG_REOPEN_ALL" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
 

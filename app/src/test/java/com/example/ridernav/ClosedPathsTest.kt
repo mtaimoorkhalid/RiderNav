@@ -25,13 +25,13 @@ class ClosedPathsTest {
 
     @Test fun routeThroughClosureIsBlocked() {
         val closed = ClosedPaths()
-        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)))
+        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan")
         assertTrue(closed.blocks(line))
     }
 
     @Test fun parallelStreetFarEnoughAwayIsNotBlocked() {
         val closed = ClosedPaths()
-        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)))
+        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan")
         // About 57 m to the east.
         val other = listOf(Point.fromLngLat(18.0740, 59.3100), Point.fromLngLat(18.0740, 59.3130))
         assertFalse(closed.blocks(other))
@@ -40,21 +40,50 @@ class ClosedPathsTest {
     @Test fun closureAtTheStartIsIgnored() {
         // The rider is standing at the barrier: a route leaving from here is not "through" it.
         val closed = ClosedPaths()
-        closed.add(listOf(start))
+        closed.add(listOf(start), "Götgatan")
         assertFalse(closed.blocks(line))
     }
 
     @Test fun closuresExpire() {
         val closed = ClosedPaths()
-        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), now = 0L)
+        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan", now = 0L)
         assertEquals(0, closed.active(now = ClosedPaths.LIFETIME_MILLIS + 1).size)
     }
 
     @Test fun savedAndRestored() {
         val closed = ClosedPaths()
-        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)))
+        closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan")
         val restored = ClosedPaths.fromJson(closed.toJson())
         assertNotNull(restored.firstHit(line))
+    }
+
+    @Test fun reopeningOneClosureKeepsTheOthers() {
+        val closed = ClosedPaths()
+        val first = closed.add(listOf(Point.fromLngLat(18.0730, 59.3115)), "Götgatan")
+        closed.add(listOf(Point.fromLngLat(18.0800, 59.3200)), "Ringvägen")
+        closed.remove(first.id)
+        assertEquals(listOf("Ringvägen"), closed.list().map { it.label })
+        assertFalse(closed.blocks(line))
+    }
+
+    @Test fun ridingThroughAClosureReopensIt() {
+        val closed = ClosedPaths()
+        val stretch = RouteGeometry.pointsAhead(line, 0, start, from = 20.0, to = 80.0, step = 10.0)
+        closed.add(stretch, "Götgatan")
+        // Riding along the line, sampling the position every 5 m.
+        val reopened = RouteGeometry.pointsAhead(line, 0, start, from = 0.0, to = 100.0, step = 5.0)
+            .flatMap { closed.noteRiderAt(it) }
+        assertEquals(1, reopened.size)
+        assertEquals(0, closed.count)
+    }
+
+    @Test fun ridingPastAtADistanceKeepsItClosed() {
+        val closed = ClosedPaths()
+        closed.add(RouteGeometry.pointsAhead(line, 0, start, from = 20.0, to = 80.0, step = 10.0), "Götgatan")
+        val parallel = listOf(Point.fromLngLat(18.0740, 59.3100), Point.fromLngLat(18.0740, 59.3130))
+        RouteGeometry.pointsAhead(parallel, 0, parallel.first(), from = 0.0, to = 100.0, step = 5.0)
+            .forEach { closed.noteRiderAt(it) }
+        assertEquals(1, closed.count)
     }
 
     @Test fun offsetMovesSideways() {

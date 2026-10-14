@@ -9,35 +9,70 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * Paths the rider marked as closed (construction). Routes that pass within [CLEARANCE_METERS]
- * of a closed spot are treated as blocked. Spots expire after [LIFETIME_MILLIS].
+ * Paths the rider marked as closed (construction). Each tap on "Path closed ahead" is one
+ * [Closure]: a short stretch of points. Routes passing within [CLEARANCE_METERS] of a closed
+ * point are treated as blocked. Closures expire after [LIFETIME_MILLIS], can be reopened by
+ * hand, and reopen themselves when the rider actually rides through them.
  */
-class ClosedPaths(initial: List<ClosedSpot> = emptyList()) {
-    data class ClosedSpot(val point: Point, val expiresAt: Long)
+class ClosedPaths(initial: List<Closure> = emptyList()) {
+    data class Closure(
+        val id: Long,
+        val points: List<Point>,
+        val label: String,
+        val createdAt: Long,
+        val expiresAt: Long
+    )
 
-    private var spots: List<ClosedSpot> = initial
+    private var closures: List<Closure> = initial
+    /** Points of each closure the rider has passed on this run of the app. */
+    private val passed = mutableMapOf<Long, MutableSet<Int>>()
 
-    fun active(now: Long = System.currentTimeMillis()): List<Point> =
-        spots.filter { it.expiresAt > now }.map { it.point }
+    fun list(now: Long = System.currentTimeMillis()): List<Closure> = closures.filter { it.expiresAt > now }
 
-    val count: Int get() = active().size
+    fun active(now: Long = System.currentTimeMillis()): List<Point> = list(now).flatMap { it.points }
 
-    fun add(points: List<Point>, now: Long = System.currentTimeMillis()) {
-        spots = (spots.filter { it.expiresAt > now } + points.map { ClosedSpot(it, now + LIFETIME_MILLIS) })
-            .takeLast(MAX_SPOTS)
+    val count: Int get() = list().size
+
+    fun add(points: List<Point>, label: String, now: Long = System.currentTimeMillis()): Closure {
+        val id = maxOf(now, (closures.maxOfOrNull { it.id } ?: 0L) + 1)
+        val closure = Closure(id, points, label, now, now + LIFETIME_MILLIS)
+        closures = (list(now) + closure).takeLast(MAX_CLOSURES)
+        return closure
+    }
+
+    fun remove(id: Long) {
+        closures = closures.filter { it.id != id }
+        passed.remove(id)
     }
 
     fun clear() {
-        spots = emptyList()
+        closures = emptyList()
+        passed.clear()
     }
 
-    /** The first closed spot this line passes, ignoring the start where the rider is standing. */
+    /**
+     * Records the rider's position. A closure whose points the rider has mostly passed close by
+     * is evidently open again, so it is removed and returned.
+     */
+    fun noteRiderAt(here: Point, now: Long = System.currentTimeMillis()): List<Closure> {
+        val reopened = list(now).filter { closure ->
+            val seen = passed.getOrPut(closure.id) { mutableSetOf() }
+            closure.points.forEachIndexed { i, point ->
+                if (RouteGeometry.distanceMeters(here, point) < RIDDEN_METERS) seen += i
+            }
+            seen.size >= closure.points.size * 0.7
+        }
+        reopened.forEach { remove(it.id) }
+        return reopened
+    }
+
+    /** The first closed spot this line passes, ignoring spots right where the rider is standing. */
     fun firstHit(line: List<Point>): Point? {
         val closed = active()
         if (closed.isEmpty() || line.size < 2) return null
         val start = line.first()
         return closed.firstOrNull { spot ->
-            RouteGeometry.distanceMeters(spot, start) > CLEARANCE_METERS &&
+            RouteGeometry.distanceMeters(spot, start) > START_IGNORE_METERS &&
                 RouteGeometry.distanceToLine(spot, line) < CLEARANCE_METERS
         }
     }
@@ -45,20 +80,44 @@ class ClosedPaths(initial: List<ClosedSpot> = emptyList()) {
     fun blocks(line: List<Point>): Boolean = firstHit(line) != null
 
     fun toJson(): String = JSONArray().apply {
-        spots.forEach { put(JSONObject().put("lon", it.point.longitude()).put("lat", it.point.latitude())
-            .put("until", it.expiresAt)) }
+        closures.forEach { closure ->
+            put(JSONObject()
+                .put("id", closure.id)
+                .put("label", closure.label)
+                .put("created", closure.createdAt)
+                .put("until", closure.expiresAt)
+                .put("points", JSONArray().apply {
+                    closure.points.forEach { put(JSONArray().put(it.longitude()).put(it.latitude())) }
+                }))
+        }
     }.toString()
 
     companion object {
         const val CLEARANCE_METERS = 12.0
+        /** Closed spots this close to where the rider is don't count: riding away from them is fine. */
+        const val START_IGNORE_METERS = 25.0
+        const val RIDDEN_METERS = 8.0
         const val LIFETIME_MILLIS = 7L * 24 * 60 * 60 * 1000
-        private const val MAX_SPOTS = 80
+        private const val MAX_CLOSURES = 30
 
         fun fromJson(json: String?): ClosedPaths = ClosedPaths(runCatching {
             val array = JSONArray(json ?: return ClosedPaths())
             (0 until array.length()).mapNotNull { i ->
                 val item = array.optJSONObject(i) ?: return@mapNotNull null
-                ClosedSpot(Point.fromLngLat(item.getDouble("lon"), item.getDouble("lat")), item.getLong("until"))
+                val until = item.getLong("until")
+                val pointList = item.optJSONArray("points")
+                if (pointList == null) {
+                    // Older format: one point per entry.
+                    Closure(until + i, listOf(Point.fromLngLat(item.getDouble("lon"), item.getDouble("lat"))),
+                        "Closed path", until - LIFETIME_MILLIS, until)
+                } else {
+                    val points = (0 until pointList.length()).map { p ->
+                        val xy = pointList.getJSONArray(p)
+                        Point.fromLngLat(xy.getDouble(0), xy.getDouble(1))
+                    }
+                    Closure(item.getLong("id"), points, item.optString("label", "Closed path"),
+                        item.optLong("created", until - LIFETIME_MILLIS), until)
+                }
             }
         }.getOrDefault(emptyList()))
     }
