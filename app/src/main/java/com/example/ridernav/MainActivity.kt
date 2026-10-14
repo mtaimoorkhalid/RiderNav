@@ -3,14 +3,17 @@ package com.example.ridernav
 import android.Manifest
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Rational
 import android.speech.RecognizerIntent
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
@@ -133,6 +136,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var map: MapView
     private var styleReady by mutableStateOf(false)
     private var screenVisible by mutableStateOf(false)
+    /** True while RiderNav runs as a small floating window over other apps. */
+    private var inPip by mutableStateOf(false)
     private var defaultLocationProvider: LocationProvider? = null
     private var navigationLocationProvider = NavigationLocationProvider()
     private var usingNavigationSource = false
@@ -237,7 +242,9 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (model.searchField != null) model.dismissSearch()
-                else if (model.active) moveTaskToBack(true)
+                else if (model.active) {
+                    if (!enterFloatingWindow()) moveTaskToBack(true)
+                }
                 else finish()
             }
         })
@@ -248,6 +255,37 @@ class MainActivity : ComponentActivity() {
             ))
         }
         if (savedInstanceState == null) handleIncoming(intent)
+    }
+
+    /** Leaving the app mid-ride (Home, recent apps) shrinks it into the floating window. */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Android 12+ enters automatically through setAutoEnterEnabled.
+        if (Build.VERSION.SDK_INT < 31) enterFloatingWindow()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        if (isInPictureInPictureMode && model.active) model.recenter()
+    }
+
+    private fun floatingWindowSupported() =
+        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun floatingWindowParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(3, 4))
+        if (Build.VERSION.SDK_INT >= 31) builder.setAutoEnterEnabled(model.active).setSeamlessResizeEnabled(true)
+        return builder.build()
+    }
+
+    private fun updateFloatingWindow() {
+        if (floatingWindowSupported()) runCatching { setPictureInPictureParams(floatingWindowParams()) }
+    }
+
+    private fun enterFloatingWindow(): Boolean {
+        if (!model.active || !floatingWindowSupported() || isInPictureInPictureMode) return false
+        return runCatching { enterPictureInPictureMode(floatingWindowParams()) }.getOrDefault(false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -696,6 +734,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         LaunchedEffect(model.active, styleReady, screenVisible) {
+            updateFloatingWindow()
             if (model.active) {
                 editing = false
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -750,6 +789,25 @@ class MainActivity : ComponentActivity() {
                 val landscape = maxWidth > maxHeight
                 val cardWidth = if (landscape) Modifier.widthIn(max = 360.dp) else Modifier.fillMaxWidth()
                 AndroidView(factory = { map }, modifier = Modifier.matchParentSize())
+                if (inPip) {
+                    // Floating window: only the map and a compact next-turn strip.
+                    LaunchedEffect(Unit) { bottomHeight = 0 }
+                    if (model.active) Surface(Modifier.fillMaxWidth().align(Alignment.TopStart)
+                        .onSizeChanged { topHeight = it.height },
+                        color = Color.White, contentColor = Ink, shadowElevation = 2.dp) {
+                        val guidance = model.guidance
+                        Row(Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            TurnIcon(guidance.sign, Ink, Modifier.size(26.dp))
+                            Column(Modifier.padding(start = 8.dp)) {
+                                if (guidance.turnDistance.isNotBlank()) Text(guidance.turnDistance,
+                                    fontSize = 14.sp, fontWeight = FontWeight.Bold, lineHeight = 16.sp)
+                                Text(guidance.road.ifBlank { guidance.instruction }, fontSize = 12.sp,
+                                    lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                } else {
                 if (model.active) {
                     Surface(onClick = model::repeatInstruction,
                         modifier = cardWidth.align(Alignment.TopStart).padding(8.dp)
@@ -883,9 +941,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                }
             }
         }
-        if (editing && !model.active) {
+        if (editing && !model.active && !inPip) {
             val close = { editing = false; model.dismissSearch() }
             ModalBottomSheet(onDismissRequest = close,
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -893,7 +952,7 @@ class MainActivity : ComponentActivity() {
                 AddressEditor(onFind = { close(); model.findRoutes() }, onClose = close)
             }
         }
-        model.pendingExternal?.let { next ->
+        if (!inPip) model.pendingExternal?.let { next ->
             AlertDialog(onDismissRequest = model::dismissPending,
                 title = { Text("New address") },
                 text = {
@@ -912,7 +971,7 @@ class MainActivity : ComponentActivity() {
                     }
                 })
         }
-        if (more) {
+        if (more && !inPip) {
             ModalBottomSheet(onDismissRequest = { more = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 containerColor = Color.White, contentColor = Ink) {
