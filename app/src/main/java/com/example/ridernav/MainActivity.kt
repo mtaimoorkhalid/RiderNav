@@ -313,7 +313,9 @@ class MainActivity : ComponentActivity() {
         }) { loadedStyle ->
             if (nightMap != night) return@loadStyle
             // Use one house-number layer and one set of food labels, avoiding duplicates.
-            loadedStyle.getLayerAs<SymbolLayer>("housenum-label")?.visibility(Visibility.NONE)
+            listOf("housenum-label", "building-number-label").forEach {
+                loadedStyle.getLayerAs<SymbolLayer>(it)?.visibility(Visibility.NONE)
+            }
             loadedStyle.getLayerAs<SymbolLayer>("poi-label")?.let { poi ->
                 val notFood = Expression.neq(Expression.get("class"), Expression.literal("food_and_drink"))
                 val previous = poi.filter
@@ -323,7 +325,12 @@ class MainActivity : ComponentActivity() {
             loadedStyle.styleLayers.filter { it.id.contains("traffic") }
                 .forEach { loadedStyle.getLayer(it.id)?.visibility(Visibility.NONE) }
             // Everything RiderNav draws goes under the map's labels, so street names stay readable.
-            val labels = loadedStyle.styleLayers.firstOrNull { it.type == "symbol" }?.id
+            // The route goes above every road and path layer and below the first label after them.
+            val styleLayers = loadedStyle.styleLayers
+            val lastRoad = styleLayers.indexOfLast { layer ->
+                layer.type == "line" && listOf("road", "bridge", "tunnel").any { layer.id.startsWith(it) }
+            }
+            val labels = styleLayers.drop(lastRoad + 1).firstOrNull { it.type == "symbol" }?.id
             fun addUnderLabels(layer: Layer) {
                 if (labels != null) loadedStyle.addLayerBelow(layer, labels) else loadedStyle.addLayer(layer)
             }
