@@ -139,6 +139,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
     var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
         private set
+    /** Exactly what the last app that opened RiderNav sent (link and extras), for checking. */
+    var lastIncoming by mutableStateOf(prefs.getString("lastIncoming", null))
+        private set
     /** Buzz before and at each turn. */
     var vibrateTurns by mutableStateOf(prefs.getBoolean("vibrateTurns", true))
         private set
@@ -1007,6 +1010,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         following = false
         freeLookAnchor = currentPoint
     }
+    fun recordIncoming(description: String) {
+        val stamped = SimpleDateFormat("d MMM HH:mm", Locale.UK).format(Date()) + "\n" + description
+        lastIncoming = stamped
+        prefs.edit().putString("lastIncoming", stamped).apply()
+    }
+
     fun toggleVibrateTurns() {
         vibrateTurns = !vibrateTurns
         prefs.edit().putBoolean("vibrateTurns", vibrateTurns).apply()
