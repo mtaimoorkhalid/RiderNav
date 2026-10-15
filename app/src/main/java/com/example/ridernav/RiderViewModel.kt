@@ -336,10 +336,23 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun addressAt(shared: ExternalDestination.Coordinates): RiderAddress {
         val pin = Point.fromLngLat(shared.longitude, shared.latitude)
         val nearest = runCatching { addresses.reverse(pin) }.getOrNull()
-        val name = nearest?.streetAddress ?: shared.label ?: "Shared location"
-        // Route to the address's entrance when it is close to the shared pin.
-        val routeTo = nearest?.point?.takeIf { distanceBetween(it, pin) < 60.0 } ?: pin
-        return RiderAddress(name, nearest?.locality.orEmpty(), nearest?.fullAddress ?: name, routeTo, pin)
+        // The nearest address only counts as "this address" when it sits right at the shared
+        // point. Otherwise it's a neighbour (e.g. the petrol station next to the restaurant).
+        val exact = nearest != null && distanceBetween(nearest.pin, pin) < EXACT_ADDRESS_METERS
+        val name = shared.label ?: when {
+            nearest == null -> "Shared location"
+            exact -> nearest.streetAddress
+            else -> "Near ${nearest.streetAddress}"
+        }
+        val full = shared.label ?: when {
+            nearest == null -> name
+            exact -> nearest.fullAddress
+            else -> "Near ${nearest.fullAddress}"
+        }
+        // Trust the sender's point. An address's street access point can sit across the road
+        // (33 m away at a McDonald's pickup), so it's only used when it is right at the point.
+        val routeTo = nearest?.point?.takeIf { exact && distanceBetween(it, pin) < EXACT_ADDRESS_METERS } ?: pin
+        return RiderAddress(name, nearest?.locality.orEmpty(), full, routeTo, pin)
     }
 
     private fun deliver(address: RiderAddress, startWhenReady: Boolean = false) {
@@ -1062,6 +1075,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 }
+
+/**
+ * How close the nearest address must be to a shared point to be named as that point's address,
+ * and how close its street access must be to be used as the route's end.
+ */
+private const val EXACT_ADDRESS_METERS = 15.0
 
 fun formatDistance(meters: Double): String {
     if (!meters.isFinite()) return "—"
