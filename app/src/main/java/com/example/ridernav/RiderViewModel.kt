@@ -630,13 +630,27 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun detour(origin: Point, target: RiderAddress, through: NavigationRoute): List<NavigationRoute> {
         val firstRound = detoursAround(origin, target, through, keep = emptyList(),
             distances = listOf(100.0, 200.0, 350.0, 550.0))
-        firstRound.filter { !blocked(it.first) }.minByOrNull { it.first.directionsRoute.duration() }
+        firstRound.filter { !blocked(it.first) }.minByOrNull { detourCost(it.first, origin) }
             ?.let { return listOf(it.first) }
-        val secondRound = firstRound.sortedBy { it.first.directionsRoute.duration() }.take(3).flatMap { (route, vias) ->
+        val secondRound = firstRound.sortedBy { detourCost(it.first, origin) }.take(3).flatMap { (route, vias) ->
             detoursAround(origin, target, route, keep = vias, distances = listOf(150.0, 300.0))
         }
         return secondRound.map { it.first }.filter { !blocked(it) }
-            .minByOrNull { it.directionsRoute.duration() }?.let { listOf(it) }.orEmpty()
+            .minByOrNull { detourCost(it, origin) }?.let { listOf(it) }.orEmpty()
+    }
+
+    /**
+     * Riding time plus five minutes for every U-turn after the start, so a detour that doubles
+     * back loses to one that flows. Turning around right where the rider stands is often the
+     * real way out of a closure, so U-turns near the start are free.
+     */
+    private fun detourCost(route: NavigationRoute, origin: Point): Double {
+        val uTurns = route.directionsRoute.legs().orEmpty().flatMap { it.steps().orEmpty() }.count { step ->
+            val maneuver = step.maneuver()
+            (maneuver.modifier() == "uturn" || maneuver.type() == "uturn") &&
+                distanceBetween(maneuver.location(), origin) > 40.0
+        }
+        return route.directionsRoute.duration() + uTurns * 300.0
     }
 
     /** Routes via points beside the first closure on [through], plus any [keep] vias; each with its vias. */

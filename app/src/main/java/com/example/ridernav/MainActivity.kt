@@ -107,6 +107,8 @@ import com.mapbox.maps.extension.style.layers.properties.generated.TextAnchor
 import com.mapbox.maps.extension.style.layers.properties.generated.Visibility
 import com.mapbox.maps.extension.style.sources.generated.vectorSource
 import com.mapbox.maps.extension.style.style
+import com.mapbox.maps.plugin.animation.MapAnimationOptions
+import com.mapbox.maps.plugin.animation.camera
 import com.mapbox.maps.plugin.annotation.annotations
 import com.mapbox.maps.plugin.annotation.AnnotationConfig
 import com.mapbox.maps.plugin.annotation.generated.CircleAnnotationManager
@@ -174,6 +176,9 @@ class MainActivity : ComponentActivity() {
     private var routeGeometry: List<Point> = emptyList()
     private var smoothBearing: Double? = null
     private var arrowBearing: Double? = null
+    /** A recenter glide in progress: the camera blends from where it was into following the rider. */
+    private var glide: ValueAnimator? = null
+    private var glideFrom: com.mapbox.maps.CameraState? = null
     private var lastFollowFrame = 0L
     private var markers: CircleAnnotationManager? = null
     private var cameraSerial = 0L
@@ -242,6 +247,7 @@ class MainActivity : ComponentActivity() {
     }
     private val moveListener = object : OnMoveListener {
         override fun onMoveBegin(detector: MoveGestureDetector) {
+            stopGlide()
             cameraSerial++
             model.userMovedMap()
         }
@@ -250,6 +256,7 @@ class MainActivity : ComponentActivity() {
     }
     private val scaleListener = object : OnScaleListener {
         override fun onScaleBegin(detector: StandardScaleGestureDetector) {
+            stopGlide()
             cameraSerial++
             model.userMovedMap()
         }
@@ -258,6 +265,7 @@ class MainActivity : ComponentActivity() {
     }
     private val rotateListener = object : OnRotateListener {
         override fun onRotateBegin(detector: RotateGestureDetector) {
+            stopGlide()
             cameraSerial++
             model.userMovedMap()
         }
@@ -856,7 +864,10 @@ class MainActivity : ComponentActivity() {
                 .padding(EdgeInsets(0.0, 0.0, 0.0, 0.0)).build(),
             overlayInsets(), 17.0, null
         ) { camera ->
-            if (serial == cameraSerial && screenVisible && !isDestroyed) map.mapboxMap.setCamera(camera)
+            if (serial == cameraSerial && screenVisible && !isDestroyed) {
+                stopGlide()
+                map.camera.easeTo(camera, MapAnimationOptions.mapAnimationOptions { duration(GLIDE_MILLIS) })
+            }
         }
     }
     private fun overlayInsets(): EdgeInsets {
@@ -913,6 +924,22 @@ class MainActivity : ComponentActivity() {
         lastFollowFrame = now
         val camera = map.mapboxMap.cameraState
         val target = lookAheadBearing(point) ?: renderedBearing ?: camera.bearing
+        val from = glideFrom
+        val progress = glide?.animatedValue as? Float
+        if (from != null && progress != null) {
+            // Recenter glide: move the whole camera from where it was to the moving rider.
+            val t = progress.toDouble()
+            val bearing = (from.bearing + angleBetween(from.bearing, target) * t).mod(360.0)
+            smoothBearing = bearing
+            map.mapboxMap.setCamera(CameraOptions.Builder()
+                .center(Point.fromLngLat(from.center.longitude() + (point.longitude() - from.center.longitude()) * t,
+                    from.center.latitude() + (point.latitude() - from.center.latitude()) * t))
+                .zoom(from.zoom + (model.followZoom - from.zoom) * t)
+                .pitch(from.pitch + (model.followPitch - from.pitch) * t)
+                .padding(blend(from.padding, followInsets(), t))
+                .bearing(bearing).build())
+            return
+        }
         val current = smoothBearing ?: camera.bearing
         val turnEase = 1 - exp(-seconds / 0.8)
         val bearing = (current + angleBetween(current, target) * turnEase).mod(360.0)
@@ -970,15 +997,45 @@ class MainActivity : ComponentActivity() {
         )
     }
     private fun centerHere() {
-        val point = (if (model.active) renderedPoint else null) ?: model.currentPoint ?: return
         cameraSerial++
-        map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
-            .zoom(if (model.active) model.followZoom else 16.5)
-            .bearing(if (model.active) (lookAheadBearing(point) ?: renderedBearing ?: model.matcher?.enhancedLocation?.bearing ?: 0.0)
-                .also { smoothBearing = it } else 0.0)
-            .pitch(if (model.active) model.followPitch else 0.0)
-            .padding(if (model.active) followInsets() else overlayInsets()).build())
+        if (model.active && renderedPoint != null) {
+            startGlide()
+            return
+        }
+        val point = model.currentPoint ?: return
+        map.camera.easeTo(CameraOptions.Builder().center(point).zoom(16.5).bearing(0.0).pitch(0.0)
+            .padding(overlayInsets()).build(), MapAnimationOptions.mapAnimationOptions { duration(GLIDE_MILLIS) })
     }
+
+    /** Glides the camera to the rider over about a second, tracking them as they keep moving. */
+    private fun startGlide() {
+        stopGlide()
+        glideFrom = map.mapboxMap.cameraState
+        glide = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = GLIDE_MILLIS
+            interpolator = android.view.animation.PathInterpolator(0.4f, 0f, 0.2f, 1f)
+            addUpdateListener { followRenderedPosition() }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (glide === animation) {
+                        glide = null
+                        glideFrom = null
+                    }
+                }
+            })
+            start()
+        }
+    }
+
+    private fun stopGlide() {
+        glide?.cancel()
+        glide = null
+        glideFrom = null
+    }
+
+    private fun blend(a: EdgeInsets, b: EdgeInsets, t: Double) = EdgeInsets(
+        a.top + (b.top - a.top) * t, a.left + (b.left - a.left) * t,
+        a.bottom + (b.bottom - a.bottom) * t, a.right + (b.right - a.right) * t)
     private fun zoom(delta: Double) {
         // While following, zoom changes the remembered preference instead of breaking the follow.
         if (model.active && model.following) {
@@ -1085,8 +1142,8 @@ class MainActivity : ComponentActivity() {
                     // In landscape the map buttons run down the right edge; keep the compass clear of them.
                     marginRight = with(density) { (if (landscapeScreen) 62.dp else 4.dp).toPx() }
                 }
-                if (model.active && model.following) centerHere()
-                else if (!model.active && model.chosenRoute != null) fitRoute()
+                // While following, the per-frame follow already picks up the new layout.
+                if (!model.active && model.chosenRoute != null) fitRoute()
             }
         }
         Surface(Modifier.fillMaxSize(), color = Color(0xFFE9EEF2)) {
@@ -1946,6 +2003,8 @@ const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
+/** How long recentering and overview moves take. */
+private const val GLIDE_MILLIS = 900L
 /** How far ahead on the route the camera looks to choose its direction. */
 private const val CAMERA_LOOK_AHEAD_METERS = 20.0
 /** How far ahead on the route the position arrow points; shorter, so it still turns at real corners. */

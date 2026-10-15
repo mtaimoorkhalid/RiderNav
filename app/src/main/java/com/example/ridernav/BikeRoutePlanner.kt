@@ -31,7 +31,14 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
             .applyDefaultNavigationOptions(DirectionsCriteria.PROFILE_CYCLING)
             .profile(DirectionsCriteria.PROFILE_CYCLING)
             .coordinatesList(listOf(origin) + vias + destination)
-            .apply { if (vias.isNotEmpty()) waypointIndicesList(listOf(0, vias.size + 1)) }
+            .apply {
+                if (vias.isNotEmpty()) {
+                    waypointIndicesList(listOf(0, vias.size + 1))
+                    // Cycling routes may turn back at a forced point by default, which made detours
+                    // ride up to the point and U-turn. Keep going the same way instead.
+                    continueStraight(true)
+                }
+            }
             .waypointNamesList(listOf(originName.take(150), destinationName.take(150)))
             .alternatives(vias.isEmpty())
             // Never route onto a ferry.
