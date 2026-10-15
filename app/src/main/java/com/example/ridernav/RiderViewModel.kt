@@ -623,21 +623,28 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private fun blocked(route: NavigationRoute): Boolean = closures.blocks(routeLine(route))
 
     /**
-     * Tries routes forced through points to the left and right of the closure and keeps the
-     * fastest clear one. If every detour runs into another closure, a second round also goes
-     * around that one.
+     * Tries routes forced through points all around the closure (8 directions, near and far)
+     * and returns up to three clear ones, best first: the best is ridden, the others are shown
+     * faded so the rider can tap one. If every detour runs into another closure, a second round
+     * also goes around that one.
      */
     private suspend fun detour(origin: Point, target: RiderAddress, through: NavigationRoute): List<NavigationRoute> {
         val firstRound = detoursAround(origin, target, through, keep = emptyList(),
-            distances = listOf(100.0, 200.0, 350.0, 550.0))
-        firstRound.filter { !blocked(it.first) }.minByOrNull { detourCost(it.first, origin) }
-            ?.let { return listOf(it.first) }
+            distances = listOf(80.0, 160.0, 300.0))
+        val clear = bestClear(firstRound.map { it.first }, origin)
+        if (clear.isNotEmpty()) return clear
         val secondRound = firstRound.sortedBy { detourCost(it.first, origin) }.take(3).flatMap { (route, vias) ->
-            detoursAround(origin, target, route, keep = vias, distances = listOf(150.0, 300.0))
+            detoursAround(origin, target, route, keep = vias, distances = listOf(150.0))
         }
-        return secondRound.map { it.first }.filter { !blocked(it) }
-            .minByOrNull { detourCost(it, origin) }?.let { listOf(it) }.orEmpty()
+        return bestClear(secondRound.map { it.first }, origin)
     }
+
+    /** Clear routes, cheapest first, without near-duplicates. */
+    private fun bestClear(routes: List<NavigationRoute>, origin: Point): List<NavigationRoute> =
+        routes.filter { !blocked(it) }
+            .sortedBy { detourCost(it, origin) }
+            .distinctBy { (it.directionsRoute.distance() / 25).toInt() to (it.directionsRoute.duration() / 15).toInt() }
+            .take(3)
 
     /**
      * Riding time plus five minutes for every U-turn after the start, so a detour that doubles
@@ -659,8 +666,10 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         val line = routeLine(through)
         val hit = closures.firstHit(line) ?: return emptyList()
         val heading = RouteGeometry.bearingNear(hit, line)
+        // A ring of points around the closure, so short ways round (like the next street over)
+        // are tried as well as wide loops.
         val options = distances.flatMap { meters ->
-            listOf(-90.0, 90.0).map { side -> RouteGeometry.offset(hit, heading + side, meters) }
+            (0 until 8).map { i -> RouteGeometry.offset(hit, heading + i * 45.0, meters) }
         }.map { via -> (keep + via).sortedBy { RouteGeometry.distanceMeters(origin, it) } }
         return coroutineScope {
             options.map { vias ->
