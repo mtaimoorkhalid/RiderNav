@@ -411,9 +411,6 @@ class MainActivity : ComponentActivity() {
             model.clearClosedPaths()
             return
         }
-        if (intent?.action == Intent.ACTION_VIEW || intent?.action == Intent.ACTION_SEND) {
-            model.recordIncoming(describeIncoming(intent))
-        }
         if (intent?.action == ACTION_PASTE_AND_GO) {
             // Android only lets the app read the clipboard once its window has focus.
             pasteWhenFocused = true
@@ -430,20 +427,6 @@ class MainActivity : ComponentActivity() {
         else model.openExternal(shared)
     }
 
-    /** The sending app, link and every extra value, so we can see what e.g. Uber includes. */
-    private fun describeIncoming(intent: Intent): String = buildString {
-        referrer?.host?.let { append("From: ").append(it).append('\n') }
-        append("Action: ").append(intent.action?.substringAfterLast('.')).append('\n')
-        intent.dataString?.let { append("Link: ").append(it).append('\n') }
-        intent.type?.let { append("Type: ").append(it).append('\n') }
-        intent.extras?.let { extras ->
-            extras.keySet().sorted().forEach { key ->
-                @Suppress("DEPRECATION")
-                append("Extra ").append(key).append(": ").append(extras.get(key)?.toString()?.take(300)).append('\n')
-            }
-        }
-    }.trim()
-
     /** Loads the day or night map with RiderNav's own layers, then rebuilds what is drawn on it. */
     private fun loadMapStyle(night: Boolean) {
         if (nightMap == night) return
@@ -456,7 +439,6 @@ class MainActivity : ComponentActivity() {
         routeArrowView = null
         val halo = if (night) "#1B232C" else "#FFFFFF"
         map.mapboxMap.loadStyle(style(if (night) NavigationStyles.NAVIGATION_NIGHT_STYLE else Style.MAPBOX_STREETS) {
-            +vectorSource(DETAILS_SOURCE) { url(OfflineMaps.STREET_DETAILS) }
             +image("rider-food-icon", foodIcon())
             +symbolLayer("rider-house-numbers", DETAILS_SOURCE) {
                 sourceLayer("housenum_label")
@@ -1547,23 +1529,6 @@ class MainActivity : ComponentActivity() {
                     Modifier.weight(1f), selected = model.avoidGravel, onClick = model::toggleAvoidGravel)
             }
             OfflineMapCard()
-            model.lastIncoming?.let { received ->
-                Text("Last link received", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted,
-                    modifier = Modifier.padding(top = 4.dp))
-                Surface(shape = RoundedCornerShape(12.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        androidx.compose.foundation.text.selection.SelectionContainer {
-                            Text(received, fontSize = 12.sp, lineHeight = 16.sp,
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
-                        }
-                        TextButton(onClick = {
-                            getSystemService(ClipboardManager::class.java)
-                                ?.setPrimaryClip(ClipData.newPlainText("Last link", received))
-                            if (Build.VERSION.SDK_INT < 33) toast("Copied")
-                        }, contentPadding = PaddingValues(0.dp)) { Text("Copy", color = Blue) }
-                    }
-                }
-            }
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
             if (model.active) ControlTile("Repeat turn",
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
@@ -1648,17 +1613,21 @@ class MainActivity : ComponentActivity() {
                 Text(when (state) {
                     OfflineState.Checking -> "Checking…"
                     OfflineState.NotDownloaded ->
-                        "Keeps the map and rerouting working in tunnels and weak signal. Downloads on Wi-Fi."
-                    is OfflineState.Downloading -> "Downloading… ${state.percent}% · waits for Wi-Fi"
-                    is OfflineState.Ready -> when {
-                        !state.searchIncluded ->
-                            "Saved · ${state.megabytes} MB. Tap Update to also search addresses without internet."
-                        state.complete ->
-                            "Saved on this phone · ${state.megabytes} MB · map, rerouting and address search"
-                        else -> "Partly saved · ${state.megabytes} MB"
-                    }
-                    is OfflineState.Failed -> "Download stopped: ${state.message}"
+                        "Keeps the map, rerouting and address search working without signal. Downloads on Wi-Fi."
+                    is OfflineState.Downloading ->
+                        "Downloading ${state.part.label.lowercase()}… ${state.percent}% · waits for Wi-Fi"
+                    is OfflineState.Ready -> if (state.complete)
+                        "Saved on this phone · ${state.megabytes} MB · map, rerouting and address search"
+                        else "Partly saved · ${state.megabytes} MB"
                 }, fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
+                // Which parts are missing, and Mapbox's reason when a download failed.
+                if (state is OfflineState.Ready && !state.complete) OfflinePart.entries.forEach { part ->
+                    val ok = part in state.saved
+                    Text(buildString {
+                        append(if (ok) "✓ " else "✗ ").append(part.label)
+                        if (!ok) append(state.errors[part]?.let { " — $it" } ?: " — not saved yet")
+                    }, fontSize = 12.sp, color = if (ok) Muted else EndRed, modifier = Modifier.padding(top = 2.dp))
+                }
                 if (state is OfflineState.Downloading) LinearProgressIndicator(
                     progress = { state.percent / 100f }, color = Blue,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
@@ -2120,7 +2089,11 @@ private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
 private val Amber = Color(0xFFFFC46B)
 const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
-private const val DETAILS_SOURCE = "rider-street-details"
+/**
+ * Both map styles already carry Mapbox's street data in their "composite" source, so RiderNav's
+ * own layers (house numbers, restaurants, cycle tracks) reuse it instead of loading it again.
+ */
+private const val DETAILS_SOURCE = "composite"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
 private const val ENTRANCE_SOURCE = "rider-entrance-source"

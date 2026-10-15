@@ -2,10 +2,12 @@ package com.example.ridernav
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.mapbox.common.Cancelable
 import com.mapbox.common.NetworkRestriction
 import com.mapbox.common.TileRegionLoadOptions
 import com.mapbox.common.TileStore
+import com.mapbox.common.TilesetDescriptor
 import com.mapbox.geojson.Point
 import com.mapbox.geojson.Polygon
 import com.mapbox.maps.GlyphsRasterizationMode
@@ -16,79 +18,106 @@ import com.mapbox.maps.TilesetDescriptorOptions
 import com.mapbox.navigation.core.MapboxNavigation
 import com.mapbox.navigation.ui.maps.NavigationStyles
 import com.mapbox.search.offline.OfflineSearchEngine
-import com.mapbox.bindgen.Value
+
+/** The three parts of the offline download; each is its own region so one failing can't sink the rest. */
+enum class OfflinePart(val label: String, val regionId: String) {
+    MAP("Map", "stockholm-map"),
+    ROUTING("Rerouting", "stockholm-routing"),
+    SEARCH("Address search", "stockholm-search")
+}
 
 sealed interface OfflineState {
     data object Checking : OfflineState
     data object NotDownloaded : OfflineState
-    data class Downloading(val percent: Int) : OfflineState
-    data class Ready(val megabytes: Long, val complete: Boolean, val searchIncluded: Boolean) : OfflineState
-    data class Failed(val message: String) : OfflineState
+    data class Downloading(val percent: Int, val part: OfflinePart) : OfflineState
+    /** [saved] are the fully downloaded parts; [errors] explain the parts that failed this session. */
+    data class Ready(val megabytes: Long, val saved: Set<OfflinePart>, val errors: Map<OfflinePart, String>) : OfflineState {
+        val complete: Boolean get() = saved.size == OfflinePart.entries.size
+    }
 }
 
 /**
- * Keeps greater Stockholm on the phone: both map styles, the extra street details RiderNav
- * draws, and the routing data, so maps and rerouting keep working without signal.
- * Address search still needs the internet.
+ * Keeps greater Stockholm on the phone: both map styles, the routing data for rerouting, and
+ * the address-search data, so the app keeps working without signal.
  */
 class OfflineMaps(private val navigation: MapboxNavigation, private val onState: (OfflineState) -> Unit) {
     private val tileStore = TileStore.create()
     private val offlineManager = OfflineManager()
     private val handler = Handler(Looper.getMainLooper())
     private var task: Cancelable? = null
+    private val errors = mutableMapOf<OfflinePart, String>()
 
     private fun post(state: OfflineState) = handler.post { onState(state) }
 
     fun refresh() {
         if (task != null) return
         tileStore.getAllTileRegions { expected ->
-            val region = expected.value?.firstOrNull { it.id == REGION_ID }
-            if (region == null) {
+            val regions = expected.value.orEmpty()
+            val parts = OfflinePart.entries.mapNotNull { part -> regions.firstOrNull { it.id == part.regionId }?.let { part to it } }
+            if (parts.isEmpty() && regions.none { it.id == LEGACY_REGION }) {
                 post(OfflineState.NotDownloaded)
                 return@getAllTileRegions
             }
-            // Downloads made before offline search existed have no search marker.
-            tileStore.getTileRegionMetadata(REGION_ID) { metadata ->
-                val withSearch = metadata.value?.contents?.toString()?.contains(SEARCH_MARKER) == true
-                post(OfflineState.Ready(region.completedResourceSize / 1_000_000,
-                    region.completedResourceCount >= region.requiredResourceCount, withSearch))
-            }
+            val saved = parts.filter { (_, region) -> region.completedResourceCount >= region.requiredResourceCount }
+                .map { it.first }.toSet()
+            val bytes = regions.filter { region -> region.id == LEGACY_REGION || OfflinePart.entries.any { it.regionId == region.id } }
+                .sumOf { it.completedResourceSize }
+            post(OfflineState.Ready(bytes / 1_000_000, saved, errors.toMap()))
         }
     }
 
+    /** Downloads the parts one after another, carrying on past a failed part. */
     fun download() {
         if (task != null) return
-        post(OfflineState.Downloading(0))
+        errors.clear()
         val styleOptions = StylePackLoadOptions.Builder()
             .glyphsRasterizationMode(GlyphsRasterizationMode.IDEOGRAPHS_RASTERIZED_LOCALLY)
             .acceptExpired(false)
             .build()
         STYLES.forEach { style -> offlineManager.loadStylePack(style, styleOptions) { } }
-        val descriptors = STYLES.map { style ->
+        loadPart(0)
+    }
+
+    private fun descriptorsFor(part: OfflinePart): List<TilesetDescriptor> = when (part) {
+        OfflinePart.MAP -> STYLES.map { style ->
             offlineManager.createTilesetDescriptor(TilesetDescriptorOptions.Builder()
                 .styleURI(style)
                 .minZoom(0.toByte())
                 .maxZoom(16.toByte())
-                .tilesets(listOf(STREET_DETAILS))
                 .build())
-        } + navigation.tilesetDescriptorFactory.getLatest() + OfflineSearchEngine.createTilesetDescriptor()
+        }
+        OfflinePart.ROUTING -> listOf(navigation.tilesetDescriptorFactory.getLatest())
+        OfflinePart.SEARCH -> listOf(OfflineSearchEngine.createTilesetDescriptor())
+    }
+
+    private fun loadPart(index: Int) {
+        val part = OfflinePart.entries.getOrNull(index)
+        if (part == null) {
+            task = null
+            // The old all-in-one download is replaced once the new map part is in place.
+            if (OfflinePart.MAP !in errors) tileStore.removeTileRegion(LEGACY_REGION)
+            refresh()
+            return
+        }
+        post(OfflineState.Downloading(0, part))
         val options = TileRegionLoadOptions.Builder()
             .geometry(AREA)
-            .descriptors(descriptors)
+            .descriptors(descriptorsFor(part))
             .acceptExpired(true)
-            .metadata(Value.valueOf(SEARCH_MARKER))
             // Large download: wait for Wi-Fi rather than using mobile data.
             .networkRestriction(NetworkRestriction.DISALLOW_EXPENSIVE)
             .build()
-        task = tileStore.loadTileRegion(REGION_ID, options, { progress ->
+        task = tileStore.loadTileRegion(part.regionId, options, { progress ->
             val required = progress.requiredResourceCount.coerceAtLeast(1)
-            post(OfflineState.Downloading((progress.completedResourceCount * 100 / required).toInt()))
+            post(OfflineState.Downloading((progress.completedResourceCount * 100 / required).toInt(), part))
         }) { expected ->
             handler.post {
-                task = null
-                val region = expected.value
-                if (region != null) onState(OfflineState.Ready(region.completedResourceSize / 1_000_000, true, true))
-                else onState(OfflineState.Failed(expected.error?.message ?: "Download failed."))
+                expected.error?.let { error ->
+                    // Keep Mapbox's own reason, so the screen can say exactly what went wrong.
+                    errors[part] = "${error.type.name.lowercase().replace('_', ' ')}: ${error.message}"
+                    Log.w(TAG, "${part.label} download failed: ${error.type} ${error.message}")
+                }
+                if (task != null) loadPart(index + 1)
             }
         }
     }
@@ -101,15 +130,16 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
 
     fun remove() {
         cancel()
-        tileStore.removeTileRegion(REGION_ID)
+        (OfflinePart.entries.map { it.regionId } + LEGACY_REGION).forEach { tileStore.removeTileRegion(it) }
         STYLES.forEach { offlineManager.removeStylePack(it) }
+        errors.clear()
         post(OfflineState.NotDownloaded)
     }
 
     companion object {
-        private const val REGION_ID = "stockholm"
-        private const val SEARCH_MARKER = "with-search"
-        const val STREET_DETAILS = "mapbox://mapbox.mapbox-streets-v8"
+        private const val TAG = "RiderNavOffline"
+        /** The single download used before the parts were split. */
+        private const val LEGACY_REGION = "stockholm"
         val STYLES = listOf(Style.MAPBOX_STREETS, NavigationStyles.NAVIGATION_NIGHT_STYLE)
         /** Greater Stockholm: Kista and Täby in the north to Huddinge and Nacka in the south-east. */
         private val AREA: Polygon = Polygon.fromLngLats(listOf(listOf(
