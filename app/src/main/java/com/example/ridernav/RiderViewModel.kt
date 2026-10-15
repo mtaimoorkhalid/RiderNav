@@ -492,6 +492,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = "Address selected. Tap Find cycling routes."
     }
 
+    /** The road way in for the stretch a bike route can't cover (see [AddressSearch.roadApproach]). */
+    suspend fun roadApproach(from: Point, to: Point): List<Point>? = addresses.roadApproach(from, to)
+
     fun isSaved(address: RiderAddress): Boolean = savedPlaces.any { it.address.fullAddress == address.fullAddress }
 
     fun savePlace(name: String, address: RiderAddress) {

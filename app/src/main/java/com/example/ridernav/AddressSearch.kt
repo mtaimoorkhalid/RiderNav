@@ -148,6 +148,32 @@ class AddressSearch(private val token: String, context: Context) {
         }
 
     /** The street address at a point, used when another app shares only coordinates. */
+    /**
+     * The way in by road from where a bike route stops to the destination, e.g. a car-park
+     * driveway that bike routes may not use but a moped can. Null if roads get no closer.
+     */
+    suspend fun roadApproach(from: Point, to: Point): List<Point>? =
+        withContext(Dispatchers.IO) {
+            if (!online()) return@withContext null
+            val coordinates = "${from.longitude()},${from.latitude()};${to.longitude()},${to.latitude()}"
+            val uri = Uri.parse("https://api.mapbox.com/directions/v5/mapbox/driving/$coordinates")
+                .buildUpon()
+                .appendQueryParameter("geometries", "geojson")
+                .appendQueryParameter("overview", "full")
+                .appendQueryParameter("exclude", "motorway,ferry")
+                .appendQueryParameter("access_token", token)
+            val route = runCatching { request(uri.build().toString()) }.getOrNull()
+                ?.optJSONArray("routes")?.optJSONObject(0) ?: return@withContext null
+            val line = route.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return@withContext null
+            val points = (0 until line.length()).mapNotNull { i ->
+                line.optJSONArray(i)?.let { Point.fromLngLat(it.optDouble(0), it.optDouble(1)) }
+            }
+            val end = points.lastOrNull() ?: return@withContext null
+            // Only worth showing if it gets clearly closer, and is a short way in, not a tour.
+            val closer = RouteGeometry.distanceMeters(end, to) < RouteGeometry.distanceMeters(from, to) - 10
+            if (closer && route.optDouble("distance", Double.MAX_VALUE) < 600.0) points + to else null
+        }
+
     suspend fun reverse(point: Point): RiderAddress? =
         if (online()) runCatching { reverseOnline(point) }.getOrNull() else null
 

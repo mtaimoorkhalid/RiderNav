@@ -67,6 +67,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import com.mapbox.android.gestures.MoveGestureDetector
 import com.mapbox.android.gestures.RotateGestureDetector
 import com.mapbox.android.gestures.StandardScaleGestureDetector
@@ -218,6 +220,7 @@ class MainActivity : ComponentActivity() {
     }
     private var placeDialog by mutableStateOf<PlaceDialog?>(null)
     private var entranceFor: Point? = null
+    private var lastBitFor: Pair<Point, Point>? = null
 
     /** A closed path the rider tapped on the map, waiting for "open again?". */
     private var tappedClosure by mutableStateOf<ClosedPaths.Closure?>(null)
@@ -897,13 +900,29 @@ class MainActivity : ComponentActivity() {
         val pin = model.destination?.pin
         val gap = if (end != null && pin != null) RouteGeometry.distanceMeters(end, pin) else 0.0
         if (end == null || pin == null || gap < 15.0) {
+            lastBitFor = null
             source.featureCollection(FeatureCollection.fromFeatures(emptyList()))
             return
         }
-        val middle = Point.fromLngLat((end.longitude() + pin.longitude()) / 2, (end.latitude() + pin.latitude()) / 2)
+        showLastBit(listOf(end, pin))
+        // Then look up the actual way in by road (a moped can use driveways bike routes can't)
+        // and draw that path instead of the straight line.
+        val key = end to pin
+        lastBitFor = key
+        lifecycleScope.launch {
+            val path = model.roadApproach(end, pin) ?: return@launch
+            if (lastBitFor == key) showLastBit(path)
+        }
+    }
+
+    private fun showLastBit(path: List<Point>) {
+        val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(LAST_BIT_SOURCE) ?: return
+        val length = path.zipWithNext { a, b -> RouteGeometry.distanceMeters(a, b) }.sum()
+        val middle = path[path.size / 2].let { if (path.size == 2) Point.fromLngLat(
+            (path[0].longitude() + path[1].longitude()) / 2, (path[0].latitude() + path[1].latitude()) / 2) else it }
         source.featureCollection(FeatureCollection.fromFeatures(listOf(
-            Feature.fromGeometry(LineString.fromLngLats(listOf(end, pin))),
-            Feature.fromGeometry(middle).apply { addStringProperty("label", formatDistance(gap)) }
+            Feature.fromGeometry(LineString.fromLngLats(path)),
+            Feature.fromGeometry(middle).apply { addStringProperty("label", formatDistance(length)) }
         )))
     }
 
