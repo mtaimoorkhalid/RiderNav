@@ -569,6 +569,26 @@ class MainActivity : ComponentActivity() {
                     .build())
                 .routeLineBelowLayerId(labels ?: "rider-house-numbers")
                 .build())
+            // The last stretch the route can't cover (e.g. into a car park), drawn dotted to the destination.
+            loadedStyle.addSource(geoJsonSource(LAST_BIT_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            loadedStyle.addLayer(lineLayer("rider-last-bit", LAST_BIT_SOURCE) {
+                lineColor("#1676EA")
+                lineWidth(3.5)
+                lineCap(LineCap.ROUND)
+                lineDasharray(listOf(0.1, 2.0))
+            })
+            loadedStyle.addLayer(symbolLayer("rider-last-bit-label", LAST_BIT_SOURCE) {
+                filter(Expression.has("label"))
+                textField(Expression.get("label"))
+                textSize(13.0)
+                textColor("#1676EA")
+                textHaloColor(if (night) "#1B232C" else "#FFFFFF")
+                textHaloWidth(2.5)
+                textAllowOverlap(true)
+                textIgnorePlacement(true)
+            })
             // The destination's entrance, shown big on arrival so the rider finds the door.
             loadedStyle.addSource(geoJsonSource(ENTRANCE_SOURCE) {
                 featureCollection(FeatureCollection.fromFeatures(emptyList()))
@@ -864,6 +884,27 @@ class MainActivity : ComponentActivity() {
             }
         }
         drawRouteLabels()
+        drawLastBit()
+    }
+
+    /**
+     * Mapbox routes can't go into some places (car parks, squares), so a route may stop tens of
+     * metres from the destination, even across a road. That gap is drawn dotted, with its length.
+     */
+    private fun drawLastBit() {
+        val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(LAST_BIT_SOURCE) ?: return
+        val end = routeGeometry.lastOrNull()
+        val pin = model.destination?.pin
+        val gap = if (end != null && pin != null) RouteGeometry.distanceMeters(end, pin) else 0.0
+        if (end == null || pin == null || gap < 15.0) {
+            source.featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            return
+        }
+        val middle = Point.fromLngLat((end.longitude() + pin.longitude()) / 2, (end.latitude() + pin.latitude()) / 2)
+        source.featureCollection(FeatureCollection.fromFeatures(listOf(
+            Feature.fromGeometry(LineString.fromLngLats(listOf(end, pin))),
+            Feature.fromGeometry(middle).apply { addStringProperty("label", formatDistance(gap)) }
+        )))
     }
 
     /**
@@ -1192,6 +1233,7 @@ class MainActivity : ComponentActivity() {
             if (styleReady && screenVisible) {
                 drawMarkers()
                 highlightDestinationBuilding()
+                drawLastBit()
             }
         }
         LaunchedEffect(model.cameraCommand, styleReady, screenVisible) {
@@ -2097,6 +2139,7 @@ private const val DETAILS_SOURCE = "composite"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
 private const val ENTRANCE_SOURCE = "rider-entrance-source"
+private const val LAST_BIT_SOURCE = "rider-last-bit-source"
 /** How long recentering and overview moves take. */
 private const val GLIDE_MILLIS = 900L
 /** How far ahead on the route the camera looks to choose its direction. */
