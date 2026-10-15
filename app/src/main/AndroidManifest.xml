@@ -97,6 +97,7 @@
                 <action android:name="com.example.ridernav.DEBUG_PATH_CLOSED" />
                 <action android:name="com.example.ridernav.DEBUG_REOPEN_ALL" />
                 <action android:name="com.example.ridernav.DEBUG_OVERVIEW" />
+                <action android:name="com.example.ridernav.DEBUG_OFFLINE_DOWNLOAD" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
 

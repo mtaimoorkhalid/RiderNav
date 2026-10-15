@@ -115,9 +115,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var searchError by mutableStateOf("")
         private set
-    /** The suggestions shown came from the offline map data, not the internet. */
-    var searchOffline by mutableStateOf(false)
-        private set
     var routing by mutableStateOf(false)
         private set
     var routes by mutableStateOf<List<NavigationRoute>>(emptyList())
@@ -450,7 +447,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 val matches = addresses.search(query, currentPoint)
                 if (serial == searchSerial && !closed) {
                     searchResults = matches
-                    searchOffline = addresses.lastResultsOffline
                     if (matches.isEmpty()) searchError = "No address found. Try adding the house number."
                 }
             } catch (cancelled: CancellationException) {
@@ -458,7 +454,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: Exception) {
                 if (serial == searchSerial && !closed) {
                     searchError = if (error is IOException) {
-                        "Could not reach address search. Check your internet connection."
+                        "No internet. Saved and recent places still work; new addresses need a connection."
                     } else error.message ?: "Address search failed."
                 }
             } finally {

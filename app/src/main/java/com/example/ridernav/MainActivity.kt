@@ -407,6 +407,10 @@ class MainActivity : ComponentActivity() {
             model.overview()
             return
         }
+        if (debuggable && intent?.action == "com.example.ridernav.DEBUG_OFFLINE_DOWNLOAD") {
+            model.downloadOfflineMap()
+            return
+        }
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_REOPEN_ALL") {
             model.clearClosedPaths()
             return
@@ -1613,11 +1617,11 @@ class MainActivity : ComponentActivity() {
                 Text(when (state) {
                     OfflineState.Checking -> "Checking…"
                     OfflineState.NotDownloaded ->
-                        "Keeps the map, rerouting and address search working without signal. Downloads on Wi-Fi."
+                        "Keeps the map and rerouting working without signal. Downloads on Wi-Fi."
                     is OfflineState.Downloading ->
                         "Downloading ${state.part.label.lowercase()}… ${state.percent}% · waits for Wi-Fi"
                     is OfflineState.Ready -> if (state.complete)
-                        "Saved on this phone · ${state.megabytes} MB · map, rerouting and address search"
+                        "Saved on this phone · ${state.megabytes} MB · map and rerouting"
                         else "Partly saved · ${state.megabytes} MB"
                 }, fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
                 // Which parts are missing, and Mapbox's reason when a download failed.
@@ -1729,10 +1733,6 @@ class MainActivity : ComponentActivity() {
                         if (model.searchField == field) {
                             if (model.searchError.isNotBlank()) Text(model.searchError,
                                 Modifier.padding(12.dp), color = Muted)
-                            if (model.searchOffline && model.searchResults.isNotEmpty()) Text(
-                                "No internet · results from the offline map",
-                                Modifier.padding(start = 4.dp, top = 4.dp),
-                                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
                             model.searchResults.forEach { address ->
                                 Suggestion(if (address.isPlace) Control.PLACE else Control.PIN,
                                     address.streetAddress, address.locality,

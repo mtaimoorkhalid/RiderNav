@@ -68,38 +68,23 @@ enum class AddressField { FROM, TO }
 
 class AddressSearch(private val token: String, context: Context) {
     private val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
-    private val offline = OfflineAddressSearch()
-    /** Whether the latest results came from the phone's offline data instead of the internet. */
-    @Volatile var lastResultsOffline = false
-        private set
-
     private fun online(): Boolean = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 
     /**
-     * Searches online, and on the phone when there is no internet. Text without a house number,
-     * like "Stockholm C" or "Kista Galleria", also looks for named places.
+     * Searches addresses online. Text without a house number, like "Stockholm C" or
+     * "Kista Galleria", also looks for named places. (Mapbox only offers offline search to
+     * accounts it enables, so without internet the rider uses saved and recent places.)
      */
     suspend fun search(query: String, near: Point?): List<RiderAddress> {
-        if (online()) {
-            try {
-                val wantsPlaces = query.none { it.isDigit() }
-                return coroutineScope {
-                    val places = async {
-                        if (wantsPlaces) runCatching { searchPlaces(query, near) }.getOrDefault(emptyList()) else emptyList()
-                    }
-                    val streets = async { searchOnline(query, near) }
-                    (places.await() + streets.await()).distinctBy { it.fullAddress }.take(8)
-                }.also { lastResultsOffline = false }
-            } catch (error: IOException) {
-                // Connection dropped: fall through to offline search.
+        if (!online()) throw IOException("offline")
+        val wantsPlaces = query.none { it.isDigit() }
+        return coroutineScope {
+            val places = async {
+                if (wantsPlaces) runCatching { searchPlaces(query, near) }.getOrDefault(emptyList()) else emptyList()
             }
-        }
-        return try {
-            offline.search(query.trim(), near).also { lastResultsOffline = true }
-        } catch (error: Exception) {
-            throw IllegalStateException("No internet. To search without it, download the offline map " +
-                "under ⋯ while on Wi-Fi.")
+            val streets = async { searchOnline(query, near) }
+            (places.await() + streets.await()).distinctBy { it.fullAddress }.take(8)
         }
     }
 
@@ -125,16 +110,8 @@ class AddressSearch(private val token: String, context: Context) {
         }
 
     /** The street address at a point, used when another app shares only coordinates. */
-    suspend fun reverse(point: Point): RiderAddress? {
-        if (online()) {
-            try {
-                return reverseOnline(point)
-            } catch (error: IOException) {
-                // Connection dropped: fall through to offline lookup.
-            }
-        }
-        return runCatching { offline.reverse(point) }.getOrNull()
-    }
+    suspend fun reverse(point: Point): RiderAddress? =
+        if (online()) runCatching { reverseOnline(point) }.getOrNull() else null
 
     private suspend fun reverseOnline(point: Point): RiderAddress? =
         withContext(Dispatchers.IO) {

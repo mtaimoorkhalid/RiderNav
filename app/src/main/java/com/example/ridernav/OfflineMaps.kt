@@ -17,13 +17,11 @@ import com.mapbox.maps.StylePackLoadOptions
 import com.mapbox.maps.TilesetDescriptorOptions
 import com.mapbox.navigation.core.MapboxNavigation
 import com.mapbox.navigation.ui.maps.NavigationStyles
-import com.mapbox.search.offline.OfflineSearchEngine
 
 /** The three parts of the offline download; each is its own region so one failing can't sink the rest. */
 enum class OfflinePart(val label: String, val regionId: String) {
     MAP("Map", "stockholm-map"),
-    ROUTING("Rerouting", "stockholm-routing"),
-    SEARCH("Address search", "stockholm-search")
+    ROUTING("Rerouting", "stockholm-routing")
 }
 
 sealed interface OfflineState {
@@ -37,8 +35,9 @@ sealed interface OfflineState {
 }
 
 /**
- * Keeps greater Stockholm on the phone: both map styles, the routing data for rerouting, and
- * the address-search data, so the app keeps working without signal.
+ * Keeps greater Stockholm on the phone: both map styles and the routing data for rerouting,
+ * so the map and rerouting keep working without signal. (Offline address search is a
+ * Mapbox feature that must be enabled on the account, so it isn't downloaded.)
  */
 class OfflineMaps(private val navigation: MapboxNavigation, private val onState: (OfflineState) -> Unit) {
     private val tileStore = TileStore.create()
@@ -70,6 +69,7 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
     fun download() {
         if (task != null) return
         errors.clear()
+        tileStore.removeTileRegion(OLD_SEARCH_REGION)
         val styleOptions = StylePackLoadOptions.Builder()
             .glyphsRasterizationMode(GlyphsRasterizationMode.IDEOGRAPHS_RASTERIZED_LOCALLY)
             .acceptExpired(false)
@@ -87,7 +87,6 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
                 .build())
         }
         OfflinePart.ROUTING -> listOf(navigation.tilesetDescriptorFactory.getLatest())
-        OfflinePart.SEARCH -> listOf(OfflineSearchEngine.createTilesetDescriptor())
     }
 
     private fun loadPart(index: Int) {
@@ -117,6 +116,10 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
                     errors[part] = "${error.type.name.lowercase().replace('_', ' ')}: ${error.message}"
                     Log.w(TAG, "${part.label} download failed: ${error.type} ${error.message}")
                 }
+                expected.value?.let { region ->
+                    Log.i(TAG, "${part.label} done: ${region.completedResourceCount}/${region.requiredResourceCount} " +
+                        "resources, ${region.completedResourceSize / 1_000_000} MB")
+                }
                 if (task != null) loadPart(index + 1)
             }
         }
@@ -130,7 +133,8 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
 
     fun remove() {
         cancel()
-        (OfflinePart.entries.map { it.regionId } + LEGACY_REGION).forEach { tileStore.removeTileRegion(it) }
+        (OfflinePart.entries.map { it.regionId } + LEGACY_REGION + OLD_SEARCH_REGION)
+            .forEach { tileStore.removeTileRegion(it) }
         STYLES.forEach { offlineManager.removeStylePack(it) }
         errors.clear()
         post(OfflineState.NotDownloaded)
@@ -140,6 +144,8 @@ class OfflineMaps(private val navigation: MapboxNavigation, private val onState:
         private const val TAG = "RiderNavOffline"
         /** The single download used before the parts were split. */
         private const val LEGACY_REGION = "stockholm"
+        /** Search data could not be downloaded without Mapbox enabling it; any partial copy is removed. */
+        private const val OLD_SEARCH_REGION = "stockholm-search"
         val STYLES = listOf(Style.MAPBOX_STREETS, NavigationStyles.NAVIGATION_NIGHT_STYLE)
         /** Greater Stockholm: Kista and Täby in the north to Huddinge and Nacka in the south-east. */
         private val AREA: Polygon = Polygon.fromLngLats(listOf(listOf(
