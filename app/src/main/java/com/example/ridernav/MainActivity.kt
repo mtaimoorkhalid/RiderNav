@@ -217,6 +217,9 @@ class MainActivity : ComponentActivity() {
         data class Edit(val place: SavedPlace) : PlaceDialog
     }
     private var placeDialog by mutableStateOf<PlaceDialog?>(null)
+    /** Editing the door code / note for this address. */
+    private var noteDialogFor by mutableStateOf<RiderAddress?>(null)
+    private var entranceFor: Point? = null
 
     /** A closed path the rider tapped on the map, waiting for "open again?". */
     private var tappedClosure by mutableStateOf<ClosedPaths.Closure?>(null)
@@ -321,7 +324,10 @@ class MainActivity : ComponentActivity() {
         map.gestures.addOnScaleListener(scaleListener)
         map.gestures.addOnRotateListener(rotateListener)
         map.gestures.addOnMapClickListener(mapClickListener)
-        idleWatch = map.mapboxMap.subscribeMapIdle { highlightDestinationBuilding() }
+        idleWatch = map.mapboxMap.subscribeMapIdle {
+            highlightDestinationBuilding()
+            highlightEntrance()
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (model.searchField != null) model.dismissSearch()
@@ -562,6 +568,29 @@ class MainActivity : ComponentActivity() {
                     .build())
                 .routeLineBelowLayerId(labels ?: "rider-house-numbers")
                 .build())
+            // The destination's entrance, shown big on arrival so the rider finds the door.
+            loadedStyle.addSource(geoJsonSource(ENTRANCE_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            loadedStyle.addLayer(com.mapbox.maps.extension.style.layers.generated.circleLayer(
+                "rider-entrance", ENTRANCE_SOURCE) {
+                circleRadius(9.0)
+                circleColor("#FF8F00")
+                circleStrokeColor("#FFFFFF")
+                circleStrokeWidth(3.0)
+            })
+            loadedStyle.addLayer(symbolLayer("rider-entrance-label", ENTRANCE_SOURCE) {
+                textField("Entrance")
+                textSize(13.0)
+                textColor(if (night) "#FFC266" else "#B35C00")
+                textHaloColor(if (night) "#1B232C" else "#FFFFFF")
+                textHaloWidth(2.0)
+                textAnchor(TextAnchor.BOTTOM)
+                textOffset(listOf(0.0, -1.1))
+                textAllowOverlap(true)
+                textIgnorePlacement(true)
+            })
+            entranceFor = null
             // Time and distance labels on each route, like Google Maps. Tap one to take that route.
             loadedStyle.addSource(geoJsonSource(ROUTE_LABELS_SOURCE) {
                 featureCollection(FeatureCollection.fromFeatures(emptyList()))
@@ -601,6 +630,42 @@ class MainActivity : ComponentActivity() {
             val points = if (closure.points.size >= 2) closure.points else closure.points + closure.points
             Feature.fromGeometry(LineString.fromLngLats(points)).apply { addNumberProperty("id", closure.id) }
         }))
+    }
+
+    /**
+     * On arrival, finds the mapped entrance nearest the destination and marks it. Entrances are
+     * drawn by the map from zoom 18, which is where the arrival view is.
+     */
+    private fun highlightEntrance() {
+        if (!styleReady) return
+        val style = map.mapboxMap.style ?: return
+        val source = style.getSourceAs<GeoJsonSource>(ENTRANCE_SOURCE) ?: return
+        val target = model.destination?.pin?.takeIf { model.nearArrival || model.arrived }
+        if (target == null || target != entranceFor) {
+            source.featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            if (target == null) {
+                entranceFor = null
+                return
+            }
+        }
+        if (target == entranceFor) return
+        val layers = style.styleLayers.filter { it.id.contains("entrance") && !it.id.startsWith("rider-") }.map { it.id }
+        if (layers.isEmpty() || map.mapboxMap.cameraState.zoom < 17.5) return
+        val pixel = map.mapboxMap.pixelForCoordinate(target)
+        val reach = 80.0 * resources.displayMetrics.density
+        map.mapboxMap.queryRenderedFeatures(
+            RenderedQueryGeometry(ScreenBox(ScreenCoordinate(pixel.x - reach, pixel.y - reach),
+                ScreenCoordinate(pixel.x + reach, pixel.y + reach))),
+            RenderedQueryOptions(layers, null)
+        ) { result ->
+            val door = result.value.orEmpty().mapNotNull { it.queriedFeature.feature.geometry() as? Point }
+                .minByOrNull { RouteGeometry.distanceMeters(it, target) }
+                ?.takeIf { RouteGeometry.distanceMeters(it, target) < 60.0 } ?: return@queryRenderedFeatures
+            if (model.destination?.pin != target) return@queryRenderedFeatures
+            map.mapboxMap.style?.getSourceAs<GeoJsonSource>(ENTRANCE_SOURCE)?.featureCollection(
+                FeatureCollection.fromFeatures(listOf(Feature.fromGeometry(door))))
+            entranceFor = target
+        }
     }
 
     /** Fills the destination's building in red once it is on screen. */
@@ -1057,6 +1122,8 @@ class MainActivity : ComponentActivity() {
         var bottomHeight by remember { mutableIntStateOf(0) }
         val density = LocalDensity.current
         val bottomDp = with(density) { bottomHeight.toDp() }
+        val topDp = with(density) { topHeight.toDp() }
+        var dismissedNote by rememberSaveable { mutableStateOf("") }
         var handledEditorRequest by rememberSaveable { mutableLongStateOf(0L) }
         // Day or night map; checked every minute so it changes at sunset and sunrise.
         LaunchedEffect(model.mapTheme) {
@@ -1114,6 +1181,9 @@ class MainActivity : ComponentActivity() {
         // Starting or ending a ride redraws the full route (nothing ridden yet / preview again).
         LaunchedEffect(model.active) {
             if (styleReady && screenVisible) drawRoute()
+        }
+        LaunchedEffect(model.nearArrival, model.arrived, model.destination, styleReady) {
+            if (styleReady) highlightEntrance()
         }
         LaunchedEffect(model.closedList, styleReady) {
             if (styleReady) drawClosures()
@@ -1222,6 +1292,28 @@ class MainActivity : ComponentActivity() {
                                 Modifier.weight(1f).padding(start = 12.dp),
                                 fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                             Text("RiderNav", fontSize = 11.sp, color = Color(0xFF697581))
+                        }
+                    }
+                }
+                // Door code / note pops up when arriving at an address that has one.
+                val arrivingAt = model.destination?.takeIf { model.nearArrival || model.arrived }
+                val arrivalNote = model.noteFor(arrivingAt)
+                if (arrivingAt != null && arrivalNote != null && dismissedNote != arrivingAt.fullAddress) {
+                    Surface(onClick = { noteDialogFor = arrivingAt },
+                        modifier = cardWidth.align(Alignment.TopStart).padding(start = 8.dp, end = 8.dp, top = topDp),
+                        shape = RoundedCornerShape(14.dp), color = NoteYellow, contentColor = Ink, shadowElevation = 4.dp) {
+                        Row(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Note for this address", fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                    color = NoteBrown)
+                                Text(arrivalNote, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                                    maxLines = 4, overflow = TextOverflow.Ellipsis)
+                            }
+                            IconButton(onClick = { dismissedNote = arrivingAt.fullAddress },
+                                modifier = Modifier.semantics { contentDescription = "Hide note" }) {
+                                ControlGlyph(Control.CLEAR, NoteBrown, 14.dp)
+                            }
                         }
                     }
                 }
@@ -1345,6 +1437,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (!inPip) placeDialog?.let { PlaceNameDialog(it) }
+        if (!inPip) noteDialogFor?.let { NoteDialog(it) }
         if (!inPip) tappedClosure?.let { closure ->
             AlertDialog(onDismissRequest = { tappedClosure = null },
                 title = { Text("Path marked closed") },
@@ -1413,11 +1506,18 @@ class MainActivity : ComponentActivity() {
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             model.destination?.let { Text(it.fullAddress, fontSize = 13.sp, color = Muted,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            model.noteFor(model.destination)?.let { Text(it, fontSize = 13.sp, color = NoteBrown,
+                                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         }
                         model.destination?.let { shown ->
-                            if (model.isSaved(shown)) ControlGlyph(Control.STAR, Amber, 20.dp)
-                            else TextButton(onClick = { placeDialog = PlaceDialog.SaveAddress(shown) }) {
-                                Text("Save", color = Blue)
+                            Column(horizontalAlignment = Alignment.End) {
+                                if (model.isSaved(shown)) ControlGlyph(Control.STAR, Amber, 20.dp)
+                                else TextButton(onClick = { placeDialog = PlaceDialog.SaveAddress(shown) }) {
+                                    Text("Save", color = Blue)
+                                }
+                                TextButton(onClick = { noteDialogFor = shown }) {
+                                    Text(if (model.noteFor(shown) != null) "Edit note" else "Add note", color = Blue)
+                                }
                             }
                         }
                     }
@@ -1451,6 +1551,14 @@ class MainActivity : ComponentActivity() {
                     }, if (theme == MapTheme.AUTO) "Sunset" else null, null, Modifier.weight(1f),
                         selected = model.mapTheme == theme) { model.chooseMapTheme(theme) }
                 }
+            }
+            Text("Riding", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted,
+                modifier = Modifier.padding(top = 4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ControlTile("Vibrate at turns", if (model.vibrateTurns) "On" else "Off", null, Modifier.weight(1f),
+                    selected = model.vibrateTurns, onClick = model::toggleVibrateTurns)
+                ControlTile("Avoid gravel", if (model.avoidGravel) "On \u00b7 winter" else "Off", null,
+                    Modifier.weight(1f), selected = model.avoidGravel, onClick = model::toggleAvoidGravel)
             }
             OfflineMapCard()
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
@@ -1775,6 +1883,37 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun NoteDialog(address: RiderAddress) {
+        var text by rememberSaveable(address.fullAddress) { mutableStateOf(model.noteFor(address).orEmpty()) }
+        val close = { noteDialogFor = null }
+        AlertDialog(onDismissRequest = close,
+            title = { Text("Door code & note") },
+            text = {
+                Column {
+                    Text(address.fullAddress, color = Muted)
+                    OutlinedTextField(value = text, onValueChange = { text = it.take(300) },
+                        placeholder = { Text("Code 1234, 3rd floor, entrance from the courtyard") },
+                        minLines = 3, maxLines = 6,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
+                    Text("Shown automatically when you arrive here.", fontSize = 12.sp, color = Muted,
+                        modifier = Modifier.padding(top = 6.dp))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { model.saveNote(address, text); close() }) { Text("Save", color = Blue) }
+            },
+            dismissButton = {
+                Row {
+                    if (model.noteFor(address) != null) TextButton(onClick = { model.saveNote(address, ""); close() }) {
+                        Text("Delete", color = EndRed)
+                    }
+                    TextButton(onClick = close) { Text("Cancel", color = Muted) }
+                }
+            })
+    }
+
+    @Composable
     private fun SectionLabel(text: String) {
         Text(text, Modifier.padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
             fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
@@ -1999,10 +2138,13 @@ private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
 private val Amber = Color(0xFFFFC46B)
+private val NoteYellow = Color(0xFFFFF4D6)
+private val NoteBrown = Color(0xFF8A5A00)
 const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
+private const val ENTRANCE_SOURCE = "rider-entrance-source"
 /** How long recentering and overview moves take. */
 private const val GLIDE_MILLIS = 900L
 /** How far ahead on the route the camera looks to choose its direction. */

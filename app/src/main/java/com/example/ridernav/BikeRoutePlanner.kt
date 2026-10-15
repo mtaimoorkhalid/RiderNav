@@ -13,6 +13,9 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 class BikeRoutePlanner(private val navigation: MapboxNavigation) {
+    /** Winter setting: keep off gravel and other unpaved paths. */
+    var avoidUnpaved = false
+
     /**
      * Requests cycling routes. [vias] make the route pass those points without stopping,
      * which is how detours around closed paths are found.
@@ -41,8 +44,9 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
             }
             .waypointNamesList(listOf(originName.take(150), destinationName.take(150)))
             .alternatives(vias.isEmpty())
-            // Never route onto a ferry.
-            .excludeList(listOf(DirectionsCriteria.EXCLUDE_FERRY))
+            // Never route onto a ferry; in winter mode, not onto gravel either.
+            .excludeList(listOfNotNull(DirectionsCriteria.EXCLUDE_FERRY,
+                DirectionsCriteria.EXCLUDE_UNPAVED.takeIf { avoidUnpaved }))
             .geometries(DirectionsCriteria.GEOMETRY_POLYLINE6)
             .overview(DirectionsCriteria.OVERVIEW_FULL)
             .steps(true)

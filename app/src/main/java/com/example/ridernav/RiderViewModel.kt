@@ -72,6 +72,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         MapboxNavigationProvider.create(NavigationOptions.Builder(application).build())
     }
     private val planner = BikeRoutePlanner(navigation)
+    private val buzzer = TurnBuzzer(application)
     private val addresses = AddressSearch(token, application)
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
@@ -137,6 +138,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         private set
     /** Metres ridden after the last map touch before the map follows again; 0 turns it off. */
     var autoFollowMeters by mutableStateOf(prefs.getInt("autoFollowMeters", 100))
+        private set
+    /** Buzz before and at each turn. */
+    var vibrateTurns by mutableStateOf(prefs.getBoolean("vibrateTurns", true))
+        private set
+    /** Keep off gravel and other unpaved paths (for winter). */
+    var avoidGravel by mutableStateOf(prefs.getBoolean("avoidGravel", false))
+        private set
+    /** Door codes and notes, by address. */
+    var notes by mutableStateOf(loadNotes())
         private set
     /** Paths the rider marked closed today (each expires at midnight unless reopened earlier). */
     var closedList by mutableStateOf(closures.list())
@@ -269,6 +279,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.registerRouteProgressObserver(progressObserver)
         navigation.registerRoutesObserver(routesObserver)
         navigation.registerVoiceInstructionsObserver(voiceObserver)
+        planner.avoidUnpaved = avoidGravel
         offline.refresh()
     }
 
@@ -836,6 +847,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         wantOverview = false
         status = "Starting navigation…"
         guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
+        buzzer.reset()
         try {
             navigation.setNavigationRoutes(listOf(route) + routes.filter { it != route })
             if (practice) {
@@ -908,6 +920,12 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             remaining = "${formatDistance(progress.distanceRemaining.toDouble())} · ${minutes(progress.durationRemaining)} min left",
             eta = "Arrival ${SimpleDateFormat("HH:mm", Locale.UK).format(Date(System.currentTimeMillis() + (progress.durationRemaining * 1000).toLong()))}"
         )
+        // The turn is identified by where it is, so a reroute doesn't buzz the same corner twice.
+        val turnAt = maneuver?.location()
+        if (vibrateTurns && !offRoute && step != null && turnAt != null) {
+            buzzer.onApproach("%.4f,%.4f".format(Locale.UK, turnAt.latitude(), turnAt.longitude()),
+                step.distanceRemaining.toDouble(), sign)
+        }
         status = if (progress.stale) "Waiting for a reliable GPS update…" else when (progress.currentState) {
             RouteProgressState.INITIALIZED -> "Acquiring navigation position…"
             RouteProgressState.TRACKING -> "Navigating"
@@ -992,6 +1010,37 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         following = false
         freeLookAnchor = currentPoint
     }
+    fun toggleVibrateTurns() {
+        vibrateTurns = !vibrateTurns
+        prefs.edit().putBoolean("vibrateTurns", vibrateTurns).apply()
+    }
+
+    /** Switching gravel on or off mid-ride re-plans from here with the new setting. */
+    fun toggleAvoidGravel() {
+        avoidGravel = !avoidGravel
+        planner.avoidUnpaved = avoidGravel
+        prefs.edit().putBoolean("avoidGravel", avoidGravel).apply()
+        if (active) avoidClosures(announce = false,
+            working = if (avoidGravel) "Finding a route without gravel\u2026" else "Updating route\u2026",
+            found = if (avoidGravel) "Route updated to avoid gravel." else "Route updated.")
+    }
+
+    private fun noteKey(address: RiderAddress) = address.fullAddress.trim().lowercase(Locale.ROOT)
+
+    fun noteFor(address: RiderAddress?): String? = address?.let { notes[noteKey(it)] }
+
+    /** Saves a door code or note for an address; an empty note removes it. */
+    fun saveNote(address: RiderAddress, text: String) {
+        val key = noteKey(address)
+        notes = if (text.isBlank()) notes - key else notes + (key to text.trim())
+        prefs.edit().putString("notes", org.json.JSONObject(notes as Map<*, *>).toString()).apply()
+    }
+
+    private fun loadNotes(): Map<String, String> = runCatching {
+        val json = org.json.JSONObject(prefs.getString("notes", null) ?: return emptyMap())
+        json.keys().asSequence().associateWith { json.getString(it) }
+    }.getOrDefault(emptyMap())
+
     fun chooseAutoFollow(meters: Int) {
         autoFollowMeters = meters
         prefs.edit().putInt("autoFollowMeters", meters).apply()
