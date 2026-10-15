@@ -7,6 +7,7 @@ import android.net.Uri
 import com.mapbox.geojson.Point
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -83,10 +84,47 @@ class AddressSearch(private val token: String, context: Context) {
             val places = async {
                 if (wantsPlaces) runCatching { searchPlaces(query, near) }.getOrDefault(emptyList()) else emptyList()
             }
-            val streets = async { searchOnline(query, near) }
-            (places.await() + streets.await()).distinctBy { it.fullAddress }.take(8)
+            // Nearest first: Mapbox can rank "Madenvägen 3, Smögen" (400 km away) above the one nearby.
+            val streets = searchOnline(query, near).let { found ->
+                if (near == null) found else found.sortedBy { RouteGeometry.distanceMeters(near, it.pin) }
+            }
+            // Address points often sit at the edge of the plot, far from the door. For the top
+            // addresses, also offer the businesses registered at exactly that street and number
+            // (e.g. "McDonald's, Madenvägen 3"), each as its own choice, listed just above it.
+            val businesses = if (wantsPlaces) emptyList() else streets.take(2).map { address ->
+                async { runCatching { businessesAt(address) }.getOrDefault(emptyList()) }
+            }.awaitAll()
+            val withBusinesses = streets.flatMapIndexed { i, address -> businesses.getOrElse(i) { emptyList() } + address }
+            (places.await() + withBusinesses).distinctBy { it.fullAddress }.take(8)
         }
     }
+
+    /** Businesses Mapbox lists at exactly [address]'s street and number, at their own location. */
+    private suspend fun businessesAt(address: RiderAddress): List<RiderAddress> =
+        withContext(Dispatchers.IO) {
+            val uri = Uri.parse("https://api.mapbox.com/search/searchbox/v1/reverse")
+                .buildUpon()
+                .appendQueryParameter("longitude", address.pin.longitude().toString())
+                .appendQueryParameter("latitude", address.pin.latitude().toString())
+                .appendQueryParameter("types", "poi")
+                .appendQueryParameter("language", "en")
+                .appendQueryParameter("limit", "10")
+                .appendQueryParameter("access_token", token)
+            val street = address.streetAddress.trim().lowercase()
+            val features = request(uri.build().toString()).optJSONArray("features") ?: return@withContext emptyList()
+            (0 until features.length()).mapNotNull { i ->
+                val properties = features.optJSONObject(i)?.optJSONObject("properties") ?: return@mapNotNull null
+                val name = properties.cleanString("name")
+                val where = properties.cleanString("full_address")
+                // Same street and number only ("Madenvägen 3," not "Madenvägen 30,"), and not the address itself.
+                if (name.isBlank() || name.equals(address.streetAddress, ignoreCase = true) ||
+                    !where.lowercase().startsWith("$street,")) return@mapNotNull null
+                val coordinates = properties.optJSONObject("coordinates") ?: return@mapNotNull null
+                val pin = coordinates.pointOrNull() ?: return@mapNotNull null
+                val entrance = coordinates.optJSONArray("routable_points")?.optJSONObject(0)?.pointOrNull() ?: pin
+                RiderAddress(name, where, "$name, $where", entrance, pin, isPlace = true)
+            }.distinctBy { it.streetAddress }
+        }
 
     private suspend fun searchOnline(query: String, near: Point?): List<RiderAddress> =
         withContext(Dispatchers.IO) {
