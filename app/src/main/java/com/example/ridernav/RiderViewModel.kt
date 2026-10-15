@@ -145,9 +145,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Keep off gravel and other unpaved paths (for winter). */
     var avoidGravel by mutableStateOf(prefs.getBoolean("avoidGravel", false))
         private set
-    /** Door codes and notes, by address. */
-    var notes by mutableStateOf(loadNotes())
-        private set
     /** Paths the rider marked closed today (each expires at midnight unless reopened earlier). */
     var closedList by mutableStateOf(closures.list())
         private set
@@ -1024,22 +1021,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             working = if (avoidGravel) "Finding a route without gravel\u2026" else "Updating route\u2026",
             found = if (avoidGravel) "Route updated to avoid gravel." else "Route updated.")
     }
-
-    private fun noteKey(address: RiderAddress) = address.fullAddress.trim().lowercase(Locale.ROOT)
-
-    fun noteFor(address: RiderAddress?): String? = address?.let { notes[noteKey(it)] }
-
-    /** Saves a door code or note for an address; an empty note removes it. */
-    fun saveNote(address: RiderAddress, text: String) {
-        val key = noteKey(address)
-        notes = if (text.isBlank()) notes - key else notes + (key to text.trim())
-        prefs.edit().putString("notes", org.json.JSONObject(notes as Map<*, *>).toString()).apply()
-    }
-
-    private fun loadNotes(): Map<String, String> = runCatching {
-        val json = org.json.JSONObject(prefs.getString("notes", null) ?: return emptyMap())
-        json.keys().asSequence().associateWith { json.getString(it) }
-    }.getOrDefault(emptyMap())
 
     fun chooseAutoFollow(meters: Int) {
         autoFollowMeters = meters

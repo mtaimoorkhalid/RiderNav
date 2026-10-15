@@ -217,8 +217,6 @@ class MainActivity : ComponentActivity() {
         data class Edit(val place: SavedPlace) : PlaceDialog
     }
     private var placeDialog by mutableStateOf<PlaceDialog?>(null)
-    /** Editing the door code / note for this address. */
-    private var noteDialogFor by mutableStateOf<RiderAddress?>(null)
     private var entranceFor: Point? = null
 
     /** A closed path the rider tapped on the map, waiting for "open again?". */
@@ -1123,7 +1121,6 @@ class MainActivity : ComponentActivity() {
         val density = LocalDensity.current
         val bottomDp = with(density) { bottomHeight.toDp() }
         val topDp = with(density) { topHeight.toDp() }
-        var dismissedNote by rememberSaveable { mutableStateOf("") }
         var handledEditorRequest by rememberSaveable { mutableLongStateOf(0L) }
         // Day or night map; checked every minute so it changes at sunset and sunrise.
         LaunchedEffect(model.mapTheme) {
@@ -1295,28 +1292,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Door code / note pops up when arriving at an address that has one.
-                val arrivingAt = model.destination?.takeIf { model.nearArrival || model.arrived }
-                val arrivalNote = model.noteFor(arrivingAt)
-                if (arrivingAt != null && arrivalNote != null && dismissedNote != arrivingAt.fullAddress) {
-                    Surface(onClick = { noteDialogFor = arrivingAt },
-                        modifier = cardWidth.align(Alignment.TopStart).padding(start = 8.dp, end = 8.dp, top = topDp),
-                        shape = RoundedCornerShape(14.dp), color = NoteYellow, contentColor = Ink, shadowElevation = 4.dp) {
-                        Row(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Note for this address", fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                                    color = NoteBrown)
-                                Text(arrivalNote, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                                    maxLines = 4, overflow = TextOverflow.Ellipsis)
-                            }
-                            IconButton(onClick = { dismissedNote = arrivingAt.fullAddress },
-                                modifier = Modifier.semantics { contentDescription = "Hide note" }) {
-                                ControlGlyph(Control.CLEAR, NoteBrown, 14.dp)
-                            }
-                        }
-                    }
-                }
                 Column(Modifier.align(Alignment.BottomEnd)
                     .padding(end = 10.dp, bottom = if (landscape) 14.dp else bottomDp + 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1437,7 +1412,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (!inPip) placeDialog?.let { PlaceNameDialog(it) }
-        if (!inPip) noteDialogFor?.let { NoteDialog(it) }
         if (!inPip) tappedClosure?.let { closure ->
             AlertDialog(onDismissRequest = { tappedClosure = null },
                 title = { Text("Path marked closed") },
@@ -1506,17 +1480,12 @@ class MainActivity : ComponentActivity() {
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             model.destination?.let { Text(it.fullAddress, fontSize = 13.sp, color = Muted,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                            model.noteFor(model.destination)?.let { Text(it, fontSize = 13.sp, color = NoteBrown,
-                                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         }
                         model.destination?.let { shown ->
                             Column(horizontalAlignment = Alignment.End) {
                                 if (model.isSaved(shown)) ControlGlyph(Control.STAR, Amber, 20.dp)
                                 else TextButton(onClick = { placeDialog = PlaceDialog.SaveAddress(shown) }) {
                                     Text("Save", color = Blue)
-                                }
-                                TextButton(onClick = { noteDialogFor = shown }) {
-                                    Text(if (model.noteFor(shown) != null) "Edit note" else "Add note", color = Blue)
                                 }
                             }
                         }
@@ -1762,7 +1731,8 @@ class MainActivity : ComponentActivity() {
                                 Modifier.padding(start = 4.dp, top = 4.dp),
                                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Muted)
                             model.searchResults.forEach { address ->
-                                Suggestion(Control.PIN, address.streetAddress, address.locality,
+                                Suggestion(if (address.isPlace) Control.PLACE else Control.PIN,
+                                    address.streetAddress, address.locality,
                                     onLongClick = { copyAddress(address) }) {
                                     model.chooseAddress(field, address)
                                     next()
@@ -1793,7 +1763,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         } else if (model.savedPlaces.isEmpty()) Text(
-                            "Type a street and house number, or tap the microphone and say it.",
+                            "Type a street and house number, or a place like Kista Galleria.",
                             Modifier.padding(12.dp), color = Muted)
                     }
                 }
@@ -1880,37 +1850,6 @@ class MainActivity : ComponentActivity() {
             drawCircle(Color.White, 2.5.dp.toPx(), Offset(x, top))
             drawCircle(EndRed, 6.dp.toPx(), Offset(x, bottom))
         }
-    }
-
-    @Composable
-    private fun NoteDialog(address: RiderAddress) {
-        var text by rememberSaveable(address.fullAddress) { mutableStateOf(model.noteFor(address).orEmpty()) }
-        val close = { noteDialogFor = null }
-        AlertDialog(onDismissRequest = close,
-            title = { Text("Door code & note") },
-            text = {
-                Column {
-                    Text(address.fullAddress, color = Muted)
-                    OutlinedTextField(value = text, onValueChange = { text = it.take(300) },
-                        placeholder = { Text("Code 1234, 3rd floor, entrance from the courtyard") },
-                        minLines = 3, maxLines = 6,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
-                    Text("Shown automatically when you arrive here.", fontSize = 12.sp, color = Muted,
-                        modifier = Modifier.padding(top = 6.dp))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { model.saveNote(address, text); close() }) { Text("Save", color = Blue) }
-            },
-            dismissButton = {
-                Row {
-                    if (model.noteFor(address) != null) TextButton(onClick = { model.saveNote(address, ""); close() }) {
-                        Text("Delete", color = EndRed)
-                    }
-                    TextButton(onClick = close) { Text("Cancel", color = Muted) }
-                }
-            })
     }
 
     @Composable
@@ -2019,6 +1958,14 @@ class MainActivity : ComponentActivity() {
                     drawArc(color, 0f, 180f, false, Offset(w * .18f, h * .22f), Size(w * .64f, h * .54f),
                         style = Stroke(stroke, cap = StrokeCap.Round))
                     line(.5f, .76f, .5f, .96f)
+                }
+                Control.PLACE -> {
+                    // A small shop front: awning and door.
+                    drawRoundRect(color, Offset(w * .14f, h * .42f), Size(w * .72f, h * .5f),
+                        androidx.compose.ui.geometry.CornerRadius(w * .06f), style = Stroke(stroke))
+                    line(.08f, .3f, .92f, .3f); line(.08f, .3f, .18f, .12f)
+                    line(.92f, .3f, .82f, .12f); line(.18f, .12f, .82f, .12f)
+                    line(.5f, .62f, .5f, .9f)
                 }
                 Control.STAR -> {
                     val star = Path()
@@ -2134,12 +2081,10 @@ private fun arrowScale(atZoom10: Double, atZoom22: Double): Expression = Express
     stop { literal(22.0); literal(atZoom22) }
 }
 
-private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE, CLOSED, STAR }
+private enum class Control { LOCATION, OVERVIEW, MORE, SEARCH, SOUND, MUTED, MIC, CLEAR, SWAP, CLOCK, PIN, PLUS, MINUS, REPEAT, PASTE, CLOSED, STAR, PLACE }
 private val Ink = Color(0xFF151B22)
 private val Blue = Color(0xFF1676EA)
 private val Amber = Color(0xFFFFC46B)
-private val NoteYellow = Color(0xFFFFF4D6)
-private val NoteBrown = Color(0xFF8A5A00)
 const val ACTION_PASTE_AND_GO = "com.example.ridernav.PASTE_AND_GO"
 private const val DETAILS_SOURCE = "rider-street-details"
 private const val BUILDING_SOURCE = "rider-destination-building-source"

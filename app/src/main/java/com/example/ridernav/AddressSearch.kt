@@ -6,6 +6,8 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import com.mapbox.geojson.Point
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -23,7 +25,9 @@ data class RiderAddress(
     val fullAddress: String,
     val point: Point,
     val pin: Point = point,
-    val confident: Boolean = false
+    val confident: Boolean = false,
+    /** A named place (shop, restaurant, centre, station) rather than a street address. */
+    val isPlace: Boolean = false
 ) {
     companion object {
         fun listToJson(addresses: List<RiderAddress>): String = JSONArray().apply {
@@ -72,11 +76,21 @@ class AddressSearch(private val token: String, context: Context) {
     private fun online(): Boolean = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 
-    /** Searches online, and on the phone when there is no internet. */
+    /**
+     * Searches online, and on the phone when there is no internet. Text without a house number,
+     * like "Stockholm C" or "Kista Galleria", also looks for named places.
+     */
     suspend fun search(query: String, near: Point?): List<RiderAddress> {
         if (online()) {
             try {
-                return searchOnline(query, near).also { lastResultsOffline = false }
+                val wantsPlaces = query.none { it.isDigit() }
+                return coroutineScope {
+                    val places = async {
+                        if (wantsPlaces) runCatching { searchPlaces(query, near) }.getOrDefault(emptyList()) else emptyList()
+                    }
+                    val streets = async { searchOnline(query, near) }
+                    (places.await() + streets.await()).distinctBy { it.fullAddress }.take(8)
+                }.also { lastResultsOffline = false }
             } catch (error: IOException) {
                 // Connection dropped: fall through to offline search.
             }
@@ -154,6 +168,31 @@ class AddressSearch(private val token: String, context: Context) {
                 }
             }
             current
+        }
+
+    /** Named places from Mapbox's place search (one request per search). */
+    private suspend fun searchPlaces(query: String, near: Point?): List<RiderAddress> =
+        withContext(Dispatchers.IO) {
+            val uri = Uri.parse("https://api.mapbox.com/search/searchbox/v1/forward")
+                .buildUpon()
+                .appendQueryParameter("q", query.trim())
+                .appendQueryParameter("access_token", token)
+                .appendQueryParameter("country", "se")
+                .appendQueryParameter("types", "poi")
+                .appendQueryParameter("language", "en")
+                .appendQueryParameter("limit", "5")
+            near?.let { uri.appendQueryParameter("proximity", "${it.longitude()},${it.latitude()}") }
+            val features = request(uri.build().toString()).optJSONArray("features") ?: return@withContext emptyList()
+            (0 until features.length()).mapNotNull { i ->
+                val properties = features.optJSONObject(i)?.optJSONObject("properties") ?: return@mapNotNull null
+                val name = properties.cleanString("name").ifBlank { return@mapNotNull null }
+                val where = properties.cleanString("full_address").ifBlank { properties.cleanString("place_formatted") }
+                val coordinates = properties.optJSONObject("coordinates") ?: return@mapNotNull null
+                val pin = coordinates.pointOrNull() ?: return@mapNotNull null
+                val entrance = coordinates.optJSONArray("routable_points")?.optJSONObject(0)?.pointOrNull() ?: pin
+                RiderAddress(name, where, listOf(name, where).filter { it.isNotBlank() }.joinToString(", "),
+                    entrance, pin, isPlace = true)
+            }
         }
 
     private fun request(url: String): JSONObject {
