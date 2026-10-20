@@ -38,6 +38,9 @@ class TurnBuzzer(context: Context) {
         }
     }
 
+    /** Three quick pulses: a "Cross here" shortcut is coming up. Different from any turn buzz. */
+    fun crossingAhead() = buzz(longArrayOf(0, 60, 90, 60, 90, 60))
+
     fun reset() {
         warnedFor = ""
         turnedFor = ""

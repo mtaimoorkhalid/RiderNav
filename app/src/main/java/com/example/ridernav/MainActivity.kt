@@ -572,6 +572,37 @@ class MainActivity : ComponentActivity() {
                     .build())
                 .routeLineBelowLayerId(labels ?: "rider-house-numbers")
                 .build())
+            // "Cross here": a marked crossing that skips a loop, dotted green with a marker on the crossing.
+            loadedStyle.addSource(geoJsonSource(CROSS_SOURCE) {
+                featureCollection(FeatureCollection.fromFeatures(emptyList()))
+            })
+            loadedStyle.addLayer(lineLayer("rider-cross-line", CROSS_SOURCE) {
+                filter(Expression.eq(Expression.geometryType(), Expression.literal("LineString")))
+                lineColor("#1E9E5A")
+                lineWidth(5.0)
+                lineCap(LineCap.ROUND)
+                lineDasharray(listOf(0.1, 1.8))
+            })
+            loadedStyle.addLayer(com.mapbox.maps.extension.style.layers.generated.circleLayer(
+                "rider-cross-marker", CROSS_SOURCE) {
+                filter(Expression.eq(Expression.geometryType(), Expression.literal("Point")))
+                circleRadius(9.0)
+                circleColor("#1E9E5A")
+                circleStrokeColor("#FFFFFF")
+                circleStrokeWidth(3.0)
+            })
+            loadedStyle.addLayer(symbolLayer("rider-cross-label", CROSS_SOURCE) {
+                filter(Expression.has("label"))
+                textField(Expression.get("label"))
+                textSize(14.0)
+                textColor(if (night) "#5BD38F" else "#1E7A46")
+                textHaloColor(if (night) "#1B232C" else "#FFFFFF")
+                textHaloWidth(2.5)
+                textAnchor(TextAnchor.BOTTOM)
+                textOffset(listOf(0.0, -1.2))
+                textAllowOverlap(true)
+                textIgnorePlacement(true)
+            })
             // The last stretch the route can't cover (e.g. into a car park), drawn dotted to the destination.
             loadedStyle.addSource(geoJsonSource(LAST_BIT_SOURCE) {
                 featureCollection(FeatureCollection.fromFeatures(emptyList()))
@@ -894,6 +925,17 @@ class MainActivity : ComponentActivity() {
      * Mapbox routes can't go into some places (car parks, squares), so a route may stop tens of
      * metres from the destination, even across a road. That gap is drawn dotted, with its length.
      */
+    private fun drawCrossHere() {
+        val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(CROSS_SOURCE) ?: return
+        val cross = model.crossHere
+        source.featureCollection(FeatureCollection.fromFeatures(if (cross == null) emptyList() else listOf(
+            Feature.fromGeometry(LineString.fromLngLats(listOf(cross.from, cross.crossing, cross.to))),
+            Feature.fromGeometry(cross.crossing).apply {
+                addStringProperty("label", "Cross here \u00b7 saves ${model.savedMinutes(cross)} min")
+            }
+        )))
+    }
+
     private fun drawLastBit() {
         val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(LAST_BIT_SOURCE) ?: return
         val end = routeGeometry.lastOrNull()
@@ -1244,6 +1286,9 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(model.nearArrival, model.arrived, model.destination, styleReady) {
             if (styleReady) highlightEntrance()
+        }
+        LaunchedEffect(model.crossHere, styleReady) {
+            if (styleReady) drawCrossHere()
         }
         LaunchedEffect(model.closedList, styleReady) {
             if (styleReady) drawClosures()
@@ -2159,6 +2204,7 @@ private const val BUILDING_SOURCE = "rider-destination-building-source"
 private const val CLOSURES_SOURCE = "rider-closures-source"
 private const val ENTRANCE_SOURCE = "rider-entrance-source"
 private const val LAST_BIT_SOURCE = "rider-last-bit-source"
+private const val CROSS_SOURCE = "rider-cross-source"
 /** How long recentering and overview moves take. */
 private const val GLIDE_MILLIS = 900L
 /** How far ahead on the route the camera looks to choose its direction. */

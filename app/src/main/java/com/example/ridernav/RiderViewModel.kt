@@ -42,6 +42,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import java.io.IOException
@@ -146,6 +147,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     var closedList by mutableStateOf(closures.list())
         private set
     val closedCount: Int get() = closedList.size
+    /** A marked crossing that skips a loop in the current route, shown on the map. */
+    var crossHere by mutableStateOf<CrossHere?>(null)
+        private set
+    private var crossHereRoute: String? = null
+    private var crossHereBuzzed = false
     /** Looking for a way around a closed path. */
     var avoiding by mutableStateOf(false)
         private set
@@ -227,6 +233,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             currentPoint = here
             locationRevision++
             noteRiddenThrough(here)
+            crossHere?.let { if (distanceBetween(here, it.to) < 25.0) crossHere = null }
             // Gloves-friendly: after looking around, the map follows again once the rider has
             // moved far enough. Every new touch restarts the distance, so browsing isn't interrupted.
             val anchor = freeLookAnchor
@@ -247,6 +254,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             selectedIndex = 0
             routeRevision++
             lastSpokenKey = ""
+            findCrossHere(update.navigationRoutes.first())
             val now = System.currentTimeMillis()
             if (!avoiding && now - lastAvoidAt > 20_000 && blocked(update.navigationRoutes.first())) {
                 avoidClosures(announce = false)
@@ -701,6 +709,40 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         }.flatten()
     }
 
+    /**
+     * "Cross here": if the route rides out and comes back on the other side of a road (within
+     * 60 m of itself after 300+ m), look for a mapped pedestrian crossing linking both sides and
+     * show the one that saves the most, preferring one with traffic lights if it saves within a
+     * minute of the best. Nothing to tap; if the rider crosses, normal rerouting takes over.
+     */
+    private fun findCrossHere(route: NavigationRoute) {
+        if (!active || route.id == crossHereRoute) return
+        crossHereRoute = route.id
+        crossHere = null
+        crossHereBuzzed = false
+        val line = routeLine(route)
+        scope.launch {
+            val travelled = latestProgress?.distanceTraveled?.toDouble() ?: 0.0
+            val pass = withContext(Dispatchers.Default) { RouteLoops.findSelfPass(line, startAlong = travelled) }
+                ?: return@launch
+            val middle = Point.fromLngLat((pass.from.longitude() + pass.to.longitude()) / 2,
+                (pass.from.latitude() + pass.to.latitude()) / 2)
+            val (crosswalks, signals) = runCatching { addresses.crossingsNear(middle) }.getOrNull() ?: return@launch
+            if (crosswalks.isEmpty() || !active || crossHereRoute != route.id) return@launch
+            val speed = route.directionsRoute.distance() / route.directionsRoute.duration().coerceAtLeast(1.0)
+            val options = withContext(Dispatchers.Default) {
+                RouteLoops.crossingLinks(line, crosswalks, signals, startAlong = travelled)
+            }.map { link -> link to (link.skippedMeters / speed - link.walkMeters / WALK_SPEED) }
+            val best = options.maxByOrNull { it.second } ?: return@launch
+            val withLights = options.filter { it.first.hasLights }.maxByOrNull { it.second }
+            val (link, saved) = if (withLights != null && withLights.second >= best.second - 60.0) withLights else best
+            if (saved < 60.0) return@launch
+            crossHere = CrossHere(link.from, link.crossing, link.to, link.fromAlong, link.skippedMeters, saved)
+        }
+    }
+
+    fun savedMinutes(cross: CrossHere): Int = (cross.savedSeconds / 60).roundToInt().coerceAtLeast(1)
+
     /** "Path closed ahead": marks the next stretch of the route as closed and finds a way around it. */
     fun reportPathClosed() {
         if (!active || avoiding) return
@@ -935,6 +977,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             buzzer.onApproach("%.4f,%.4f".format(Locale.UK, turnAt.latitude(), turnAt.longitude()),
                 step.distanceRemaining.toDouble(), sign)
         }
+        crossHere?.let { cross ->
+            val ahead = cross.alongMeters - progress.distanceTraveled
+            if (!crossHereBuzzed && ahead in 0.0..110.0) {
+                crossHereBuzzed = true
+                if (vibrateTurns) buzzer.crossingAhead()
+                if (voiceEnabled) voice.speak("Crossing ahead. Walk across here to save ${savedMinutes(cross)} minutes.")
+            }
+            if (ahead < -40.0) crossHere = null
+        }
         status = if (progress.stale) "Waiting for a reliable GPS update…" else when (progress.currentState) {
             RouteProgressState.INITIALIZED -> "Acquiring navigation position…"
             RouteProgressState.TRACKING -> "Navigating"
@@ -954,6 +1005,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stop(arrived: Boolean = false) {
         if (!active) return
+        crossHere = null
+        crossHereRoute = null
         active = false
         following = false
         latestProgress = null
@@ -1084,6 +1137,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
  * and how close its street access must be to be used as the route's end.
  */
 private const val EXACT_ADDRESS_METERS = 15.0
+
+/** Walking pace while pushing a moped, in metres per second (about 4.3 km/h). */
+private const val WALK_SPEED = 1.2
 
 fun formatDistance(meters: Double): String {
     if (!meters.isFinite()) return "—"

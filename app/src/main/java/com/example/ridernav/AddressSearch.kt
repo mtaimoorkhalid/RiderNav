@@ -174,6 +174,37 @@ class AddressSearch(private val token: String, context: Context) {
             if (closer && route.optDouble("distance", Double.MAX_VALUE) < 600.0) points + to else null
         }
 
+    /**
+     * Pedestrian crossings and traffic signals within [radius] metres of [center], from Mapbox's
+     * map data (the same crosswalks drawn on the map). Needs internet; empty lists without it.
+     */
+    suspend fun crossingsNear(center: Point, radius: Int = 150): Pair<List<Point>, List<Point>> =
+        withContext(Dispatchers.IO) {
+            if (!online()) return@withContext emptyList<Point>() to emptyList()
+            fun query(layer: String): List<Pair<Point, JSONObject>> {
+                val uri = Uri.parse("https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/" +
+                    "${center.longitude()},${center.latitude()}.json").buildUpon()
+                    .appendQueryParameter("radius", radius.toString())
+                    .appendQueryParameter("limit", "50")
+                    .appendQueryParameter("layers", layer)
+                    .appendQueryParameter("geometry", "point")
+                    .appendQueryParameter("dedupe", "true")
+                    .appendQueryParameter("access_token", token)
+                val features = runCatching { request(uri.build().toString()) }.getOrNull()
+                    ?.optJSONArray("features") ?: return emptyList()
+                return (0 until features.length()).mapNotNull { i ->
+                    val feature = features.optJSONObject(i) ?: return@mapNotNull null
+                    val xy = feature.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return@mapNotNull null
+                    Point.fromLngLat(xy.optDouble(0), xy.optDouble(1)) to (feature.optJSONObject("properties") ?: JSONObject())
+                }
+            }
+            val crosswalks = query("structure").filter { it.second.optString("type") == "crosswalk" }.map { it.first }
+            val signals = query("road").filter {
+                it.second.optString("class") == "traffic_signals" || it.second.optString("type") == "traffic_signals"
+            }.map { it.first }
+            crosswalks to signals
+        }
+
     suspend fun reverse(point: Point): RiderAddress? =
         if (online()) runCatching { reverseOnline(point) }.getOrNull() else null
 
