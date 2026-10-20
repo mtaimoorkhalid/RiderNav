@@ -564,6 +564,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         requestId?.let { navigation.cancelRouteRequest(it) }
         requestId = null
         routing = false
+        clearCrossHere()
         if (routes.isNotEmpty()) {
             routes = emptyList()
             routeRevision++
@@ -593,6 +594,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         routes = emptyList()
         selectedIndex = 0
         routeRevision++
+        clearCrossHere()
         previewOrigin = origin
         status = "Calculating cycling routes…"
         requestId = planner.requestRoutes(
@@ -641,6 +643,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         routeRevision++
         status = if (usable.isEmpty()) "This route passes a path you marked closed."
             else "Choose a route, then tap Start navigation."
+        chosenRoute?.let { findCrossHere(it) }
         if (startWhenReady || fromGps) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
     }
 
@@ -713,10 +716,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
      * "Cross here": if the route rides out and comes back on the other side of a road (within
      * 60 m of itself after 300+ m), look for a mapped pedestrian crossing linking both sides and
      * show the one that saves the most, preferring one with traffic lights if it saves within a
-     * minute of the best. Nothing to tap; if the rider crosses, normal rerouting takes over.
+     * minute of the best. Shown on the route preview too, so the rider can plan; the buzz and
+     * voice only come during a ride. Nothing to tap; if the rider crosses, rerouting takes over.
      */
     private fun findCrossHere(route: NavigationRoute) {
-        if (!active || route.id == crossHereRoute) return
+        if (route.id == crossHereRoute) return
         crossHereRoute = route.id
         crossHere = null
         crossHereBuzzed = false
@@ -728,7 +732,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val middle = Point.fromLngLat((pass.from.longitude() + pass.to.longitude()) / 2,
                 (pass.from.latitude() + pass.to.latitude()) / 2)
             val (crosswalks, signals) = runCatching { addresses.crossingsNear(middle) }.getOrNull() ?: return@launch
-            if (crosswalks.isEmpty() || !active || crossHereRoute != route.id) return@launch
+            if (crosswalks.isEmpty() || crossHereRoute != route.id) return@launch
             val speed = route.directionsRoute.distance() / route.directionsRoute.duration().coerceAtLeast(1.0)
             val options = withContext(Dispatchers.Default) {
                 RouteLoops.crossingLinks(line, crosswalks, signals, startAlong = travelled)
@@ -736,9 +740,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val best = options.maxByOrNull { it.second } ?: return@launch
             val withLights = options.filter { it.first.hasLights }.maxByOrNull { it.second }
             val (link, saved) = if (withLights != null && withLights.second >= best.second - 60.0) withLights else best
-            if (saved < 60.0) return@launch
+            if (saved < 60.0 || crossHereRoute != route.id) return@launch
             crossHere = CrossHere(link.from, link.crossing, link.to, link.fromAlong, link.skippedMeters, saved)
         }
+    }
+
+    private fun clearCrossHere() {
+        crossHere = null
+        crossHereRoute = null
     }
 
     fun savedMinutes(cross: CrossHere): Int = (cross.savedSeconds / 60).roundToInt().coerceAtLeast(1)
@@ -844,6 +853,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (!active && index in routes.indices) {
             selectedIndex = index
             routeRevision++
+            findCrossHere(routes[index])
         }
     }
 
@@ -1005,8 +1015,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stop(arrived: Boolean = false) {
         if (!active) return
-        crossHere = null
-        crossHereRoute = null
+        clearCrossHere()
         active = false
         following = false
         latestProgress = null
