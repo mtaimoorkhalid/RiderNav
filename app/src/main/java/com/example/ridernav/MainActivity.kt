@@ -359,6 +359,7 @@ class MainActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
+        model.noteAppState(if (isInPictureInPictureMode) "pip_on" else "pip_off")
         if (isInPictureInPictureMode && model.active) model.recenter()
     }
 
@@ -782,12 +783,14 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         screenVisible = true
+        model.noteAppState("foreground")
         map.location.addOnIndicatorPositionChangedListener(positionListener)
         map.location.addOnIndicatorBearingChangedListener(bearingListener)
         enableMapLocation()
     }
     override fun onStop() {
         screenVisible = false
+        model.noteAppState("background")
         lastAppliedLocationRevision = -1L
         lastLocationAnimationAt = 0L
         map.location.removeOnIndicatorPositionChangedListener(positionListener)
@@ -1677,6 +1680,7 @@ class MainActivity : ComponentActivity() {
                     Modifier.weight(1f), selected = model.avoidGravel, onClick = model::toggleAvoidGravel)
             }
             OfflineMapCard()
+            RideDataCard()
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
             if (model.active) ControlTile("Repeat turn",
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
@@ -1749,6 +1753,31 @@ class MainActivity : ComponentActivity() {
             // Only show voice problems, such as a missing English voice.
             if (model.voiceStatus !in setOf("Voice ready", "Preparing voice…"))
                 Text(model.voiceStatus, fontSize = 12.sp, color = Muted)
+        }
+    }
+
+    /** The ride log for learning from the rider: size, and export to share or save the files. */
+    @Composable
+    private fun RideDataCard() {
+        var summary by remember { mutableStateOf("") }
+        var exporting by remember { mutableStateOf(false) }
+        LaunchedEffect(exporting) { summary = model.rideDataSummary() }
+        Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Ride data", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (exporting) "Packing…" else "Recorded on every ride · $summary",
+                        fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
+                }
+                OutlinedButton(enabled = !exporting, onClick = {
+                    exporting = true
+                    lifecycleScope.launch {
+                        runCatching { model.exportRideData() }
+                            .onSuccess { startActivity(Intent.createChooser(it, "Export ride data")) }
+                        exporting = false
+                    }
+                }) { Text("Export", color = Blue) }
+            }
         }
     }
 

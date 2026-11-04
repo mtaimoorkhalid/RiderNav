@@ -47,6 +47,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
+import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -78,6 +79,16 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val buzzer = TurnBuzzer(application)
     private val addresses = AddressSearch(token, application)
     private val trackMap = CycleTrackMap(token, application)
+    /** The ride log for learning from the rider. */
+    private val recorder = RideRecorder(application)
+    private var arrival: ArrivalDetector? = null
+    /** Mapbox's own routes for the current preview, before the cycle-track check changed them. */
+    private var plannedRoutes: List<NavigationRoute> = emptyList()
+    /** Routes already written to this leg's log, so each is stored once. */
+    private val loggedRoutes = HashSet<String>()
+    /** Where the current destination came from: shared (another app), typed, or queued. */
+    private var addressSource = "typed"
+    private var lastProgressState: RouteProgressState? = null
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
     private val voice = VoiceGuide(application) { voiceStatus = it }
@@ -239,6 +250,23 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             locationRevision++
             noteRiddenThrough(here)
             crossHere?.let { if (distanceBetween(here, it.to) < 25.0) crossHere = null }
+            recorder.write("match", here.json()
+                .put("speed", location.speed)
+                .put("bearing", location.bearing)
+                .put("acc", location.horizontalAccuracy)
+                .put("offRoad", locationMatcherResult.isOffRoad)
+                .put("edgeProb", locationMatcherResult.roadEdgeMatchProbability.toDouble())
+                .put("teleport", locationMatcherResult.isTeleport)
+                .put("travelled", latestProgress?.distanceTraveled?.toDouble())
+                .put("remaining", latestProgress?.distanceRemaining?.toDouble())
+                .put("state", latestProgress?.currentState?.name))
+            if (!arrivalQueued && arrival?.update(here, location.speed, System.currentTimeMillis()) == true) {
+                arrivalQueued = true
+                scope.launch {
+                    yield()
+                    if (active && !closed) stop(arrived = true, arrivedBy = "ridernav")
+                }
+            }
             // Gloves-friendly: after looking around, the map follows again once the rider has
             // moved far enough. Every new touch restarts the distance, so browsing isn't interrupted.
             val anchor = freeLookAnchor
@@ -259,6 +287,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             selectedIndex = 0
             routeRevision++
             lastSpokenKey = ""
+            logRoutes(update.reason, update.navigationRoutes)
             findCrossHere(update.navigationRoutes.first())
             val now = System.currentTimeMillis()
             if (!avoiding && now - lastAvoidAt > 20_000 && blocked(update.navigationRoutes.first())) {
@@ -290,6 +319,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         navigation.registerVoiceInstructionsObserver(voiceObserver)
         planner.avoidUnpaved = avoidGravel
         offline.refresh()
+        trackMap.onTileUsed = recorder::archiveTile
     }
 
     fun hasLocationPermission(): Boolean = listOf(
@@ -314,6 +344,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun openExternal(raw: String, startWhenReady: Boolean = false) {
         if (closed) return
+        recorder.write("address_in", JSONObject().put("raw", raw).put("riding", active), always = true)
         status = "Reading shared address…"
         scope.launch {
             try {
@@ -371,6 +402,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun deliver(address: RiderAddress, startWhenReady: Boolean = false) {
+        addressSource = "shared"
         if (active) pendingExternal = address else goTo(address, startWhenReady)
     }
 
@@ -393,7 +425,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     fun switchToPending() {
         val address = pendingExternal ?: return
         pendingExternal = null
-        stop()
+        stop(reason = "replaced")
+        addressSource = "shared"
         goTo(address)
     }
     fun queuePending() {
@@ -405,8 +438,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun goToNext() {
         val next = nextDestination ?: return
-        if (active) stop()
+        if (active) stop(reason = "replaced")
         nextDestination = null
+        addressSource = "queued"
         goTo(next)
     }
 
@@ -502,6 +536,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             destination = address
             toQuery = address.fullAddress
+            addressSource = "typed"
         }
         rememberAddress(address)
         status = "Address selected. Tap Find cycling routes."
@@ -647,6 +682,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             usable = preferTracks(origin, usable)
         }
         if (serial != routeSerial || closed) return
+        plannedRoutes = found
         routing = false
         routes = usable.ifEmpty { found }
         selectedIndex = 0
@@ -706,6 +742,47 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    private fun startLeg(route: NavigationRoute, practice: Boolean) {
+        val target = destination
+        loggedRoutes.clear()
+        lastProgressState = null
+        recorder.startLeg(JSONObject()
+            .put("practice", practice)
+            .put("source", addressSource)
+            .put("fromGps", fromGps)
+            .put("origin", currentPoint?.json())
+            .put("destination", target?.let {
+                JSONObject().put("street", it.streetAddress).put("full", it.fullAddress)
+                    .put("point", it.point.json()).put("pin", it.pin.json()).put("place", it.isPlace)
+            })
+            .put("settings", JSONObject().put("avoidGravel", avoidGravel).put("vibrate", vibrateTurns)
+                .put("voice", voiceEnabled).put("autoFollow", autoFollowMeters)),
+            listenToGps = !practice && hasLocationPermission())
+        // Mapbox's own suggestion, then what was actually shown (after the cycle-track check).
+        if (plannedRoutes.any { it.id !in routes.map { r -> r.id } }) logRoutes("mapbox", plannedRoutes)
+        logRoutes("start", listOf(route) + routes.filter { it != route })
+        arrival = target?.let { ArrivalDetector(listOfNotNull(it.pin, it.point, routeLine(route).lastOrNull())) }
+    }
+
+    /** Writes routes to the ride log as Mapbox returned them; each route once per leg. */
+    private fun logRoutes(reason: String, list: List<NavigationRoute>) {
+        if (!recorder.legOpen || list.isEmpty()) return
+        val json = org.json.JSONArray()
+        list.forEach { route ->
+            if (loggedRoutes.add(route.id)) runCatching {
+                json.put(JSONObject(route.directionsRoute.toJson().replace(Regex("access_token=[^&\"]+"), "access_token=x")))
+            }
+        }
+        recorder.write("routes", JSONObject().put("reason", reason)
+            .put("ids", org.json.JSONArray(list.map { it.id })).put("new", json))
+    }
+
+    fun noteAppState(state: String) = recorder.event("app", JSONObject().put("state", state))
+
+    fun rideDataSummary(): String = recorder.summary()
+
+    suspend fun exportRideData(): android.content.Intent = withContext(Dispatchers.IO) { recorder.exportIntent() }
 
     private fun routeLine(route: NavigationRoute): List<Point> = route.directionsRoute.geometry()?.let {
         runCatching { LineString.fromPolyline(it, 6).coordinates() }.getOrNull()
@@ -809,6 +886,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val saved = if (walked == null) guess else link.skippedMeters / speed - walked.second / WALK_SPEED
             if (saved < 60.0 || crossHereRoute != route.id) return@launch
             crossHere = CrossHere(link.from, link.crossing, link.to, walk, link.fromAlong, link.skippedMeters, saved)
+            recorder.event("cross_here", JSONObject().put("route", route.id).put("crossing", link.crossing.json())
+                .put("along", link.fromAlong).put("skipped", link.skippedMeters).put("saved", saved)
+                .put("lights", link.hasLights))
         }
     }
 
@@ -836,11 +916,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             .firstOrNull { it.isNotBlank() }
         closures.add(ahead, name ?: "Unnamed path")
         saveClosures()
+        recorder.event("path_closed", JSONObject().put("name", name).put("from", ahead.first().json())
+            .put("to", ahead.last().json()))
         avoidClosures(announce = true)
     }
 
     /** The rider says a marked path is open again: stop avoiding it, and look for a shorter way. */
     fun reopenClosure(id: Long) {
+        recorder.event("path_reopened", JSONObject().put("id", id))
         closures.remove(id)
         saveClosures()
         if (active) avoidClosures(announce = false, working = "Checking for a shorter route\u2026",
@@ -912,6 +995,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchRoute(index: Int) {
         val pick = routes.getOrNull(index) ?: return
+        if (active) recorder.event("alternative_tapped", JSONObject().put("route", pick.id))
         if (active) navigation.setNavigationRoutes(listOf(pick) + routes.filter { it != pick })
         else selectRoute(index)
     }
@@ -951,7 +1035,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Rides start by themselves now; this swaps the current ride for a simulated one on the same route. */
     fun practiceInstead() {
         if (!active || practicing) return
-        stop()
+        stop(reason = "practice_instead")
         startPractice()
     }
     fun startPractice() {
@@ -976,6 +1060,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = "Starting navigation…"
         guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
         buzzer.reset()
+        startLeg(route, practice)
         try {
             navigation.setNavigationRoutes(listOf(route) + routes.filter { it != route })
             if (practice) {
@@ -1054,6 +1139,13 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             buzzer.onApproach("%.4f,%.4f".format(Locale.UK, turnAt.latitude(), turnAt.longitude()),
                 step.distanceRemaining.toDouble(), sign)
         }
+        if (progress.currentState != lastProgressState) {
+            if (progress.currentState == RouteProgressState.OFF_ROUTE || lastProgressState == RouteProgressState.OFF_ROUTE) {
+                recorder.event(if (progress.currentState == RouteProgressState.OFF_ROUTE) "off_route" else "back_on_route",
+                    JSONObject().put("travelled", progress.distanceTraveled.toDouble()))
+            }
+            lastProgressState = progress.currentState
+        }
         crossHere?.let { cross ->
             val ahead = cross.alongMeters - progress.distanceTraveled
             if (!crossHereBuzzed && ahead in 0.0..110.0) {
@@ -1075,13 +1167,19 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             arrivalQueued = true
             scope.launch {
                 yield()
-                if (active && !closed) stop(arrived = true)
+                if (active && !closed) stop(arrived = true, arrivedBy = "mapbox")
             }
         }
     }
 
-    fun stop(arrived: Boolean = false) {
+    fun stop(arrived: Boolean = false, reason: String = if (arrived) "arrived" else "stopped",
+             arrivedBy: String? = null) {
         if (!active) return
+        recorder.endLeg(reason, JSONObject()
+            .put("by", arrivedBy)
+            .put("at", currentPoint?.json())
+            .put("remaining", latestProgress?.distanceRemaining?.toDouble()))
+        arrival = null
         clearCrossHere()
         active = false
         following = false
@@ -1132,6 +1230,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun recenter() {
+        if (active && !following) recorder.event("recenter")
         freeLookAnchor = null
         following = active
         wantOverview = false
@@ -1145,6 +1244,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun userMovedMap() {
         if (!active) return
+        if (following) recorder.event("map_moved")
         following = false
         freeLookAnchor = currentPoint
     }
@@ -1169,7 +1269,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
     /** Closes the trip completely: route, destination and queued stop, back to "Ready to ride". */
     fun clearRoute() {
-        if (active) stop()
+        if (active) stop(reason = "closed")
         arrived = false
         dismissSearch()
         invalidatePreview()
@@ -1189,6 +1289,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        recorder.endLeg("app_stopped", JSONObject().put("at", currentPoint?.json()))
+        recorder.close()
         offline.cancel()
         closed = true
         active = false

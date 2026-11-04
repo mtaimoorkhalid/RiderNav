@@ -177,6 +177,8 @@ class CycleTrackMap(private val token: String, context: Context) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MapWay>>?) = size > 60
     }
     private val downloads = Semaphore(6)
+    /** Told about every tile file used, e.g. to archive it with the ride data. */
+    var onTileUsed: ((name: String, file: File) -> Unit)? = null
 
     private fun online(): Boolean = connectivity?.getNetworkCapabilities(connectivity.activeNetwork)
         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
@@ -195,8 +197,8 @@ class CycleTrackMap(private val token: String, context: Context) {
 
     private fun tile(x: Int, y: Int, online: Boolean): List<MapWay>? {
         val name = "${ZOOM}_${x}_$y"
-        synchronized(memory) { memory[name] }?.let { return it }
         val file = File(dir, "$name.pbf")
+        synchronized(memory) { memory[name] }?.let { onTileUsed?.invoke(name, file); return it }
         val fresh = file.exists() && System.currentTimeMillis() - file.lastModified() < MAX_AGE_MILLIS
         val bytes = (if (fresh) null else if (online) runCatching { download(x, y) }.getOrNull() else null)
             ?.also { runCatching { file.writeBytes(it) } }
@@ -204,6 +206,7 @@ class CycleTrackMap(private val token: String, context: Context) {
             ?: return null
         val ways = runCatching { VectorTiles.roadWays(bytes, ZOOM, x, y) }.getOrNull() ?: return null
         synchronized(memory) { memory[name] = ways }
+        onTileUsed?.invoke(name, file)
         return ways
     }
 
