@@ -24,6 +24,7 @@ import com.mapbox.navigation.base.route.NavigationRoute
 import com.mapbox.navigation.base.trip.model.RouteProgress
 import com.mapbox.navigation.base.trip.model.RouteProgressState
 import com.mapbox.navigation.core.MapboxNavigationProvider
+import com.mapbox.navigation.core.directions.session.RoutesExtra
 import com.mapbox.navigation.core.directions.session.RoutesObserver
 import com.mapbox.navigation.core.replay.route.ReplayRouteOptions
 import com.mapbox.navigation.core.replay.route.ReplayRouteSession
@@ -43,6 +44,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import java.io.IOException
@@ -75,6 +77,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val planner = BikeRoutePlanner(navigation)
     private val buzzer = TurnBuzzer(application)
     private val addresses = AddressSearch(token, application)
+    private val trackMap = CycleTrackMap(token, application)
+    /** Reroutes already checked for cycle tracks, so each is only tried once. */
+    private val trackChecked = HashSet<String>()
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
     private val offline = OfflineMaps(navigation) { offlineState = it }
@@ -258,6 +263,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val now = System.currentTimeMillis()
             if (!avoiding && now - lastAvoidAt > 20_000 && blocked(update.navigationRoutes.first())) {
                 avoidClosures(announce = false)
+            } else if (update.reason == RoutesExtra.ROUTES_UPDATE_REASON_REROUTE) {
+                keepOnTracks(update.navigationRoutes)
             }
         }
     }
@@ -635,6 +642,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (usable.isEmpty()) {
             status = "Finding a way around a closed path\u2026"
             usable = runCatching { detour(origin, target, found.first()) }.getOrDefault(emptyList())
+        } else {
+            status = "Checking cycle tracks\u2026"
+            usable = preferTracks(origin, usable)
         }
         if (serial != routeSerial || closed) return
         routing = false
@@ -645,6 +655,56 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             else "Choose a route, then tap Start navigation."
         chosenRoute?.let { findCrossHere(it) }
         if (startWhenReady || fromGps) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
+    }
+
+    /**
+     * Prefer cycle tracks: where the best of [found] rides a road with a cycle track right beside
+     * it going the same way, try the same ride forced onto the track (ending on it when the road
+     * part runs to the destination). Kept only if at most a minute slower, with no extra U-turns.
+     */
+    private suspend fun preferTracks(origin: Point, found: List<NavigationRoute>): List<NavigationRoute> {
+        val main = found.firstOrNull() ?: return found
+        if (main.directionsRoute.routeOptions()?.coordinatesList()?.size != 2) return found
+        return withTimeoutOrNull(8_000) {
+            val line = routeLine(main)
+            val ways = runCatching { trackMap.waysAlong(line) }.getOrNull() ?: return@withTimeoutOrNull found
+            val stretches = withContext(Dispatchers.Default) { TrackPreference.stretches(line, ways) }
+                .take(MAX_TRACK_POINTS)
+            if (stretches.isEmpty()) return@withTimeoutOrNull found
+            suspend fun attempt(picked: List<TrackStretch>): NavigationRoute? {
+                val end = picked.lastOrNull { it.atEnd }
+                val vias = picked.filter { !it.atEnd }.map { it.trackPoint to it.bearing }
+                return runCatching { planner.routesThrough(main, vias, end?.let { it.trackPoint to it.bearing }) }
+                    .getOrNull()?.firstOrNull()?.takeIf { goodTrackRoute(it, main, origin) }
+            }
+            // All at once first; if that fails, each alone, then the ones that worked together.
+            val better = attempt(stretches) ?: if (stretches.size == 1) null else {
+                val alone = coroutineScope { stretches.map { async { it to attempt(listOf(it)) } }.awaitAll() }
+                    .filter { it.second != null }
+                (if (alone.size > 1) attempt(alone.map { it.first }) else null)
+                    ?: alone.minByOrNull { it.second!!.directionsRoute.duration() }?.second
+            }
+            if (better == null) found else listOf(better) + found.drop(1)
+        } ?: found
+    }
+
+    private fun goodTrackRoute(candidate: NavigationRoute, base: NavigationRoute, origin: Point): Boolean =
+        !blocked(candidate) &&
+            candidate.directionsRoute.duration() <= base.directionsRoute.duration() + 60.0 &&
+            candidate.directionsRoute.distance() <= base.directionsRoute.distance() * 1.3 + 100.0 &&
+            uTurns(candidate, origin) <= uTurns(base, origin)
+
+    /** After a reroute, the same cycle-track check; the new route is swapped in if it's better. */
+    private fun keepOnTracks(found: List<NavigationRoute>) {
+        val route = found.firstOrNull() ?: return
+        if (!trackChecked.add(route.id)) return
+        scope.launch {
+            val origin = routeLine(route).firstOrNull() ?: return@launch
+            val result = preferTracks(origin, found)
+            if (result.first() != route && active && !closed && !avoiding && routes.firstOrNull()?.id == route.id) {
+                navigation.setNavigationRoutes(result)
+            }
+        }
     }
 
     private fun routeLine(route: NavigationRoute): List<Point> = route.directionsRoute.geometry()?.let {
@@ -682,14 +742,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
      * back loses to one that flows. Turning around right where the rider stands is often the
      * real way out of a closure, so U-turns near the start are free.
      */
-    private fun detourCost(route: NavigationRoute, origin: Point): Double {
-        val uTurns = route.directionsRoute.legs().orEmpty().flatMap { it.steps().orEmpty() }.count { step ->
+    private fun detourCost(route: NavigationRoute, origin: Point): Double =
+        route.directionsRoute.duration() + uTurns(route, origin) * 300.0
+
+    private fun uTurns(route: NavigationRoute, origin: Point): Int =
+        route.directionsRoute.legs().orEmpty().flatMap { it.steps().orEmpty() }.count { step ->
             val maneuver = step.maneuver()
             (maneuver.modifier() == "uturn" || maneuver.type() == "uturn") &&
                 distanceBetween(maneuver.location(), origin) > 40.0
         }
-        return route.directionsRoute.duration() + uTurns * 300.0
-    }
 
     /** Routes via points beside the first closure on [through], plus any [keep] vias; each with its vias. */
     private suspend fun detoursAround(origin: Point, target: RiderAddress, through: NavigationRoute,
@@ -739,9 +800,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             }.map { link -> link to (link.skippedMeters / speed - link.walkMeters / WALK_SPEED) }
             val best = options.maxByOrNull { it.second } ?: return@launch
             val withLights = options.filter { it.first.hasLights }.maxByOrNull { it.second }
-            val (link, saved) = if (withLights != null && withLights.second >= best.second - 60.0) withLights else best
+            val (link, guess) = if (withLights != null && withLights.second >= best.second - 60.0) withLights else best
+            if (guess < 60.0) return@launch
+            // Draw the real way on foot (pavement, over the crossing, pavement) and time it with
+            // that walk; offline, fall back to straight lines.
+            val walked = runCatching { addresses.walkingPath(listOf(link.from, link.crossing, link.to)) }.getOrNull()
+            val walk = walked?.let { listOf(link.from) + it.first + link.to } ?: listOf(link.from, link.crossing, link.to)
+            val saved = if (walked == null) guess else link.skippedMeters / speed - walked.second / WALK_SPEED
             if (saved < 60.0 || crossHereRoute != route.id) return@launch
-            crossHere = CrossHere(link.from, link.crossing, link.to, link.fromAlong, link.skippedMeters, saved)
+            crossHere = CrossHere(link.from, link.crossing, link.to, walk, link.fromAlong, link.skippedMeters, saved)
         }
     }
 
@@ -1146,6 +1213,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
  * and how close its street access must be to be used as the route's end.
  */
 private const val EXACT_ADDRESS_METERS = 15.0
+
+/** At most this many cycle-track points are forced into one route. */
+private const val MAX_TRACK_POINTS = 6
 
 /** Walking pace while pushing a moped, in metres per second (about 4.3 km/h). */
 private const val WALK_SPEED = 1.2

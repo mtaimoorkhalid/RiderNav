@@ -1,6 +1,7 @@
 package com.example.ridernav
 
 import com.mapbox.api.directions.v5.DirectionsCriteria
+import com.mapbox.api.directions.v5.models.Bearing
 import com.mapbox.api.directions.v5.models.RouteOptions
 import com.mapbox.geojson.Point
 import com.mapbox.navigation.base.extensions.applyDefaultNavigationOptions
@@ -55,8 +56,12 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
             .bannerInstructions(true)
             .voiceUnits(DirectionsCriteria.METRIC)
             .build()
+        return request(options, onReady, onError, onCancelled)
+    }
 
-        return navigation.requestRoutes(options, object : NavigationRouterCallback {
+    private fun request(options: RouteOptions, onReady: (List<NavigationRoute>) -> Unit,
+                        onError: (String) -> Unit, onCancelled: () -> Unit): Long =
+        navigation.requestRoutes(options, object : NavigationRouterCallback {
             override fun onRoutesReady(routes: List<NavigationRoute>, routerOrigin: String) {
                 val usable = routes.filter { !it.directionsRoute.geometry().isNullOrBlank() }
                 if (usable.isEmpty()) onError("No cycling route found.") else onReady(usable)
@@ -68,6 +73,49 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
                 onCancelled()
             }
         })
+
+    private suspend fun request(options: RouteOptions): List<NavigationRoute> =
+        suspendCancellableCoroutine { continuation ->
+            val id = request(options,
+                onReady = { if (continuation.isActive) continuation.resume(it) },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancelled = { if (continuation.isActive) continuation.resume(emptyList()) })
+            continuation.invokeOnCancellation { navigation.cancelRouteRequest(id) }
+        }
+
+    /**
+     * The same ride as [base] (same start, start direction and settings), but passing [vias] on
+     * cycle tracks, each ridden in the given compass direction, and ending at [end] if given.
+     * Each forced point must snap within a few metres, so it lands on the track, not the road.
+     */
+    suspend fun routesThrough(base: NavigationRoute, vias: List<Pair<Point, Double>>,
+                              end: Pair<Point, Double>?): List<NavigationRoute> {
+        val options = base.directionsRoute.routeOptions() ?: return emptyList()
+        val coordinates = options.coordinatesList()
+        if (coordinates.size != 2) return emptyList()
+        fun bearing(angle: Double, range: Double) = Bearing.builder().angle(angle).degrees(range).build()
+        val bearings = options.bearingsList()
+        val radiuses = options.radiusesList()
+        val forced = options.toBuilder()
+            .coordinatesList(listOf(coordinates.first()) + vias.map { it.first } + (end?.first ?: coordinates.last()))
+            .bearingsList(listOf(bearings?.firstOrNull()) + vias.map { bearing(it.second, 45.0) } +
+                (end?.let { bearing(it.second, 30.0) } ?: bearings?.lastOrNull()))
+            .radiusesList(listOf(radiuses?.firstOrNull()) + vias.map { TRACK_SNAP_METERS } +
+                (if (end != null) TRACK_SNAP_METERS else radiuses?.lastOrNull()))
+            .waypointIndicesList(listOf(0, vias.size + 1))
+            .approachesList(null)
+            .layersList(null)
+            .snappingIncludeClosuresList(null)
+            .snappingIncludeStaticClosuresList(null)
+            .waypointTargetsList(null)
+            .continueStraight(true)
+            .alternatives(false)
+            .build()
+        return request(forced)
+    }
+
+    private companion object {
+        const val TRACK_SNAP_METERS = 8.0
     }
 
     /** The same request as a suspend call, for trying several detours at once. */
