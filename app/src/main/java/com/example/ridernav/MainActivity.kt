@@ -105,6 +105,7 @@ import com.mapbox.maps.extension.style.sources.generated.GeoJsonSource
 import com.mapbox.maps.extension.style.sources.generated.geoJsonSource
 import com.mapbox.maps.extension.style.sources.getSourceAs
 import com.mapbox.maps.extension.style.layers.getLayerAs
+import com.mapbox.maps.extension.style.layers.properties.generated.IconRotationAlignment
 import com.mapbox.maps.extension.style.layers.properties.generated.TextAnchor
 import com.mapbox.maps.extension.style.layers.properties.generated.Visibility
 import com.mapbox.maps.extension.style.sources.generated.vectorSource
@@ -447,6 +448,7 @@ class MainActivity : ComponentActivity() {
         val halo = if (night) "#1B232C" else "#FFFFFF"
         map.mapboxMap.loadStyle(style(if (night) NavigationStyles.NAVIGATION_NIGHT_STYLE else Style.MAPBOX_STREETS) {
             +image("rider-food-icon", foodIcon())
+            +image("rider-zebra", zebraIcon(night))
             +symbolLayer("rider-house-numbers", DETAILS_SOURCE) {
                 sourceLayer("housenum_label")
                 minZoom(16.5)
@@ -478,8 +480,8 @@ class MainActivity : ComponentActivity() {
             }
         }) { loadedStyle ->
             if (nightMap != night) return@loadStyle
-            // Use one house-number layer and one set of food labels, avoiding duplicates.
-            listOf("housenum-label", "building-number-label").forEach {
+            // Use one house-number layer, one set of zebras and one set of food labels, avoiding duplicates.
+            listOf("housenum-label", "building-number-label", "crosswalks").forEach {
                 loadedStyle.getLayerAs<SymbolLayer>(it)?.visibility(Visibility.NONE)
             }
             loadedStyle.getLayerAs<SymbolLayer>("poi-label")?.let { poi ->
@@ -542,6 +544,28 @@ class MainActivity : ComponentActivity() {
                     stop { literal(15.0); literal(2.2) }
                     stop { literal(18.0); literal(4.5) }
                 })
+            })
+            // Zebra crossings: just the stripes, dark on the pale day roads and light at night, so
+            // they stand out more than the map's own pale ones while staying inside the road.
+            addUnderLabels(symbolLayer("rider-zebras", DETAILS_SOURCE) {
+                sourceLayer("structure")
+                minZoom(15.0)
+                filter(Expression.all(
+                    Expression.eq(Expression.get("type"), Expression.literal("crosswalk")),
+                    Expression.eq(Expression.geometryType(), Expression.literal("Point"))))
+                iconImage("rider-zebra")
+                iconRotate(Expression.get("direction"))
+                iconRotationAlignment(IconRotationAlignment.MAP)
+                iconSize(Expression.interpolate {
+                    linear()
+                    zoom()
+                    stop { literal(16.0); literal(0.45) }
+                    stop { literal(17.0); literal(0.6) }
+                    stop { literal(18.0); literal(0.85) }
+                    stop { literal(20.0); literal(1.6) }
+                })
+                iconAllowOverlap(true)
+                iconIgnorePlacement(true)
             })
             val routeBlue = android.graphics.Color.rgb(22, 118, 234)
             val fadedRoute = android.graphics.Color.argb(110, 90, 140, 200)
@@ -905,6 +929,20 @@ class MainActivity : ComponentActivity() {
         return bitmap
     }
 
+    /** Zebra stripes seen from above, walked across top to bottom; no box around them. */
+    private fun zebraIcon(night: Boolean): Bitmap {
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        paint.color = if (night) android.graphics.Color.argb(230, 226, 232, 238)
+            else android.graphics.Color.argb(200, 70, 80, 94)
+        for (i in 0 until 5) {
+            val top = 4f + i * 12.5f
+            canvas.drawRoundRect(10f, top, 54f, top + 6f, 1.5f, 1.5f, paint)
+        }
+        return bitmap
+    }
+
     private fun drawRoute() {
         if (routeLineView == null) return
         routeGeometry = routePoints()
@@ -929,7 +967,7 @@ class MainActivity : ComponentActivity() {
         val source = map.mapboxMap.style?.getSourceAs<GeoJsonSource>(CROSS_SOURCE) ?: return
         val cross = model.crossHere
         source.featureCollection(FeatureCollection.fromFeatures(if (cross == null) emptyList() else listOf(
-            Feature.fromGeometry(LineString.fromLngLats(listOf(cross.from, cross.crossing, cross.to))),
+            Feature.fromGeometry(LineString.fromLngLats(cross.walk)),
             Feature.fromGeometry(cross.crossing).apply {
                 addStringProperty("label", "Cross here \u00b7 saves ${model.savedMinutes(cross)} min")
             }

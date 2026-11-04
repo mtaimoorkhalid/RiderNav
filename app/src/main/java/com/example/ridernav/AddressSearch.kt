@@ -175,6 +175,32 @@ class AddressSearch(private val token: String, context: Context) {
         }
 
     /**
+     * Mapbox's walking path through [points] (e.g. kerb, crossing, kerb), with its length in
+     * metres. Null offline, or when a point is more than 15 m from any footway, so the drawn
+     * path never pretends to use a crossing the walking network doesn't reach.
+     */
+    suspend fun walkingPath(points: List<Point>): Pair<List<Point>, Double>? =
+        withContext(Dispatchers.IO) {
+            if (!online() || points.size < 2) return@withContext null
+            val coordinates = points.joinToString(";") { "${it.longitude()},${it.latitude()}" }
+            val uri = Uri.parse("https://api.mapbox.com/directions/v5/mapbox/walking/$coordinates")
+                .buildUpon()
+                .appendQueryParameter("geometries", "geojson")
+                .appendQueryParameter("overview", "full")
+                .appendQueryParameter("access_token", token)
+            val response = runCatching { request(uri.build().toString()) }.getOrNull() ?: return@withContext null
+            val snaps = response.optJSONArray("waypoints") ?: return@withContext null
+            val inner = 1 until points.size - 1
+            if (inner.any { (snaps.optJSONObject(it)?.optDouble("distance", 99.0) ?: 99.0) > 15.0 }) return@withContext null
+            val route = response.optJSONArray("routes")?.optJSONObject(0) ?: return@withContext null
+            val line = route.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return@withContext null
+            val path = (0 until line.length()).mapNotNull { i ->
+                line.optJSONArray(i)?.let { Point.fromLngLat(it.optDouble(0), it.optDouble(1)) }
+            }
+            if (path.size < 2) null else path to route.optDouble("distance")
+        }
+
+    /**
      * Pedestrian crossings and traffic signals within [radius] metres of [center], from Mapbox's
      * map data (the same crosswalks drawn on the map). Needs internet; empty lists without it.
      */

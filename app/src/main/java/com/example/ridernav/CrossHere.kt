@@ -12,6 +12,8 @@ data class CrossHere(
     val from: Point,
     val crossing: Point,
     val to: Point,
+    /** The way to walk, from [from] over [crossing] to [to], along pavements where known. */
+    val walk: List<Point>,
     /** How far along the route [from] is, in metres from the route's start. */
     val alongMeters: Double,
     val skippedMeters: Double,
