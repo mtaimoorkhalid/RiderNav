@@ -89,6 +89,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Where the current destination came from: shared (another app), typed, or queued. */
     private var addressSource = "typed"
     private var lastProgressState: RouteProgressState? = null
+    /** Closes the trip 5 s after arriving, as ✕ would. */
+    private val arrivalClose = AutoCloser(scope, ARRIVAL_CLOSE_MILLIS) { if (!active && arrived) clearRoute() }
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
     private val voice = VoiceGuide(application) { voiceStatus = it }
@@ -407,6 +409,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun goTo(address: RiderAddress, startWhenReady: Boolean = false) {
+        arrivalClose.cancel()
         dismissSearch()
         fromGps = true
         fromQuery = ""
@@ -777,6 +780,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         recorder.write("routes", JSONObject().put("reason", reason)
             .put("ids", org.json.JSONArray(list.map { it.id })).put("new", json))
     }
+
+    /** The rider is doing something on screen after arriving: leave the trip open. */
+    fun keepArrivalOpen() = arrivalClose.cancel()
 
     fun noteAppState(state: String) = recorder.event("app", JSONObject().put("state", state))
 
@@ -1192,11 +1198,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = if (arrived) "You have arrived." else "Navigation stopped."
         this.arrived = arrived
         cameraCommand++
-        // A queued delivery is planned as soon as this one arrives.
+        // A queued delivery is planned as soon as this one arrives; otherwise the trip closes by itself.
         if (arrived) nextDestination?.let { next ->
             nextDestination = null
             goTo(next)
-        }
+        } ?: arrivalClose.schedule()
     }
     private fun endPractice() {
         replaySession?.onDetached(navigation)
@@ -1269,6 +1275,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     }
     /** Closes the trip completely: route, destination and queued stop, back to "Ready to ride". */
     fun clearRoute() {
+        arrivalClose.cancel()
         if (active) stop(reason = "closed")
         arrived = false
         dismissSearch()
@@ -1315,6 +1322,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
  * and how close its street access must be to be used as the route's end.
  */
 private const val EXACT_ADDRESS_METERS = 15.0
+
+/** How long "You have arrived" shows before the trip closes by itself. */
+private const val ARRIVAL_CLOSE_MILLIS = 5_000L
 
 /** At most this many cycle-track points are forced into one route. */
 private const val MAX_TRACK_POINTS = 6

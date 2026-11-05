@@ -1262,6 +1262,8 @@ class MainActivity : ComponentActivity() {
     private fun RiderScreen() {
         var editing by rememberSaveable { mutableStateOf(false) }
         var more by rememberSaveable { mutableStateOf(false) }
+        // Opening the editor or the controls right after arriving keeps the trip open.
+        LaunchedEffect(editing, more) { if (editing || more) model.keepArrivalOpen() }
         var topHeight by remember { mutableIntStateOf(0) }
         var bottomHeight by remember { mutableIntStateOf(0) }
         val density = LocalDensity.current
