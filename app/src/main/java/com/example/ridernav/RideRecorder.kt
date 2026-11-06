@@ -19,6 +19,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -98,9 +100,37 @@ class RideLog(private val dir: File, private val header: () -> JSONObject = { JS
         const val SCHEMA = 1
         private const val FLUSH_SECONDS = 3L
 
-        /** Every readable line of a log file; a cut-off or broken line is skipped. */
-        fun read(file: File): List<JSONObject> = file.readLines(Charsets.UTF_8).mapNotNull { line ->
+        /** Every readable line of a log file (plain or .gz); a cut-off or broken line is skipped. */
+        fun read(file: File): List<JSONObject> = lines(file).mapNotNull { line ->
             if (line.isBlank()) null else runCatching { JSONObject(line) }.getOrNull()
+        }
+
+        fun lines(file: File): List<String> =
+            if (file.name.endsWith(".gz")) gzLines(file) else file.readLines(Charsets.UTF_8)
+
+        private fun gzLines(file: File): List<String> =
+            GZIPInputStream(file.inputStream()).bufferedReader(Charsets.UTF_8).use { it.readLines() }
+
+        /**
+         * Gzips every day file except [today]'s: about 22 MB a day becomes 2-3 MB.
+         * The original is only deleted once the packed copy reads back with the same lines.
+         */
+        fun compressFinishedDays(dir: File, today: String): Int {
+            var packed = 0
+            dir.listFiles { f -> f.name.startsWith("rides-") && f.name.endsWith(".jsonl") && f.name != "rides-$today.jsonl" }
+                .orEmpty().forEach { plain ->
+                    val tmp = File(dir, plain.name + ".gz.tmp")
+                    val gz = File(dir, plain.name + ".gz")
+                    runCatching {
+                        GZIPOutputStream(tmp.outputStream()).use { out -> plain.inputStream().use { it.copyTo(out) } }
+                        if (gzLines(tmp) == plain.readLines(Charsets.UTF_8) && (!gz.exists() || gz.delete()) && tmp.renameTo(gz)) {
+                            plain.delete()
+                            packed++
+                        }
+                    }
+                    tmp.delete()
+                }
+            return packed
         }
     }
 }
@@ -154,15 +184,25 @@ class GpsTap(context: Context, private val onFix: (Location) -> Unit) {
     }
 }
 
-/** Recording during rides, plus export: [RideLog] with the Android parts around it. */
-class RideRecorder(private val context: Context) {
+/**
+ * Recording during rides, plus export: [RideLog] with the Android parts around it. When not
+ * [enabled] (the stable app) it records nothing, not even GPS.
+ */
+class RideRecorder(private val context: Context, private val enabled: Boolean = true) {
     val dir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "rides")
     private val tilesDir = File(dir, "tiles")
-    private val log = RideLog(dir, header = ::header)
+    private val log by lazy { RideLog(dir, header = ::header) }
     private val gps = GpsTap(context) { fix -> log.write("gps", fix.toJson()) }
     private val archivedTiles = HashSet<String>()
 
-    val legOpen: Boolean get() = log.legId != null
+    val legOpen: Boolean get() = enabled && log.legId != null
+
+    init {
+        // Finished days are packed in the background; today's file keeps being written plainly.
+        if (enabled) Thread {
+            RideLog.compressFinishedDays(dir, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
+        }.apply { isDaemon = true; name = "ride-pack" }.start()
+    }
 
     private fun header(): JSONObject = JSONObject()
         .put("app", runCatching {
@@ -172,6 +212,7 @@ class RideRecorder(private val context: Context) {
         .put("android", Build.VERSION.SDK_INT)
 
     fun startLeg(fields: JSONObject, listenToGps: Boolean) {
+        if (!enabled) return
         log.startLeg(fields)
         if (listenToGps) gps.start() else gps.stop()
     }
@@ -182,12 +223,15 @@ class RideRecorder(private val context: Context) {
         gps.stop()
     }
 
-    fun write(kind: String, fields: JSONObject = JSONObject(), always: Boolean = false) = log.write(kind, fields, always)
+    fun write(kind: String, fields: JSONObject = JSONObject(), always: Boolean = false) {
+        if (enabled) log.write(kind, fields, always)
+    }
 
-    fun event(name: String, fields: JSONObject = JSONObject()) = log.write("event", fields.put("name", name))
+    fun event(name: String, fields: JSONObject = JSONObject()) = write("event", fields.put("name", name))
 
     /** Keeps a dated copy of each map tile used for the cycle-track check, for reproducible training. */
     fun archiveTile(name: String, source: File) {
+        if (!enabled) return
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val key = "$day/$name"
         synchronized(archivedTiles) { if (!archivedTiles.add(key)) return }
@@ -199,15 +243,15 @@ class RideRecorder(private val context: Context) {
 
     /** "N legs · X MB" for the controls sheet. */
     fun summary(): String {
-        val logs = dir.listFiles { f -> f.name.endsWith(".jsonl") }.orEmpty()
+        val logs = dir.listFiles { f -> f.name.endsWith(".jsonl") || f.name.endsWith(".jsonl.gz") }.orEmpty()
         val bytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        val legs = logs.sumOf { file -> runCatching { file.useLines { lines -> lines.count { "\"k\":\"leg_start\"" in it } } }.getOrDefault(0) }
+        val legs = logs.sumOf { file -> runCatching { RideLog.lines(file).count { "\"k\":\"leg_start\"" in it } }.getOrDefault(0) }
         return "$legs legs · ${"%.1f".format(Locale.UK, bytes / 1_000_000.0)} MB"
     }
 
     /** Zips all ride data and returns a share intent for it. */
     fun exportIntent(): Intent {
-        log.flush()
+        if (enabled) log.flush()
         Thread.sleep(200)
         val outDir = File(context.cacheDir, "export").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
         val zip = File(outDir, "ridernav-rides-" + SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(Date()) + ".zip")
@@ -228,7 +272,7 @@ class RideRecorder(private val context: Context) {
 
     fun close() {
         gps.stop()
-        log.close()
+        if (enabled) log.close()
     }
 }
 

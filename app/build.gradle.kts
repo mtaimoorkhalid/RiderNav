@@ -47,9 +47,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
 
+    // Two apps from one codebase: Lab is the rider's own (ride recording and
+    // experiments, keeps the original app id and its data); stable is for others, without them.
+    flavorDimensions += "edition"
+    productFlavors {
+        create("lab") {
+            dimension = "edition"
+            buildConfigField("boolean", "RECORD_RIDES", "true")
+        }
+        create("stable") {
+            dimension = "edition"
+            applicationIdSuffix = ".stable"
+            buildConfigField("boolean", "RECORD_RIDES", "false")
+        }
+    }
+
     buildFeatures {
         compose = true
         resValues = true
+        buildConfig = true
     }
 }
 

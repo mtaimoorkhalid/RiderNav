@@ -81,7 +81,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val trackMap = CycleTrackMap(token, application)
     private val freshFix = FreshFix(application)
     /** The ride log for learning from the rider. */
-    private val recorder = RideRecorder(application)
+    private val recorder = RideRecorder(application, enabled = BuildConfig.RECORD_RIDES)
     private var arrival: ArrivalDetector? = null
     /** Mapbox's own routes for the current preview, before the cycle-track check changed them. */
     private var plannedRoutes: List<NavigationRoute> = emptyList()
@@ -849,6 +849,27 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     /** The rider is doing something on screen after arriving: leave the trip open. */
     fun keepArrivalOpen() = arrivalClose.cancel()
+
+    /** Ride log entry for each destination-building highlight (find the cause). */
+    fun noteBuildingHighlight(pin: Point, x: Double, y: Double, before: com.mapbox.maps.CameraState,
+                              after: com.mapbox.maps.CameraState, outline: com.mapbox.geojson.Geometry?,
+                              layer: String?, hits: Int) {
+        fun camera(c: com.mapbox.maps.CameraState) = JSONObject().put("center", c.center.json())
+            .put("zoom", c.zoom).put("bearing", c.bearing).put("pitch", c.pitch)
+        val ring = when (outline) {
+            is com.mapbox.geojson.Polygon -> outline.coordinates().firstOrNull()
+            is com.mapbox.geojson.MultiPolygon -> outline.coordinates().firstOrNull()?.firstOrNull()
+            else -> null
+        }.orEmpty()
+        recorder.write("building_highlight", JSONObject()
+            .put("pin", pin.json()).put("x", x).put("y", y)
+            .put("before", camera(before)).put("after", camera(after))
+            .put("layer", layer).put("hits", hits)
+            .put("containsPin", ring.isNotEmpty() && RouteGeometry.contains(ring, pin))
+            .put("pinToOutline", if (ring.isEmpty()) null else RouteGeometry.distanceToLine(pin, ring))
+            .put("outline", org.json.JSONArray(ring.map { org.json.JSONArray(listOf(it.longitude(), it.latitude())) })),
+            always = true)
+    }
 
     fun noteAppState(state: String) = recorder.event("app", JSONObject().put("state", state))
 

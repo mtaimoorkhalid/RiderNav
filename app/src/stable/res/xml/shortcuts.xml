@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="paste_and_go"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_paste_and_go"
+        android:shortcutShortLabel="@string/paste_and_go"
+        android:shortcutLongLabel="@string/paste_and_go_long">
+        <intent
+            android:action="com.example.ridernav.PASTE_AND_GO"
+            android:targetPackage="com.example.ridernav.stable"
+            android:targetClass="com.example.ridernav.MainActivity" />
+    </shortcut>
+</shortcuts>

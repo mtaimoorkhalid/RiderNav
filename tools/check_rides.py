@@ -5,6 +5,7 @@
 Reports, per leg and overall: end reasons, GPS rate and gaps, accuracy, time in
 picture-in-picture or background, and data size.
 """
+import gzip
 import io
 import json
 import statistics
@@ -25,6 +26,8 @@ def load(path):
             for info in z.infolist():
                 if info.filename.endswith(".jsonl"):
                     logs.append((info.filename, info.file_size, z.read(info).decode("utf-8")))
+                elif info.filename.endswith(".jsonl.gz"):
+                    logs.append((info.filename, info.file_size, gzip.decompress(z.read(info)).decode("utf-8")))
                 elif info.filename.endswith(".pbf"):
                     tiles += 1
                     tile_bytes += info.file_size
@@ -32,6 +35,8 @@ def load(path):
         for f in sorted(p.rglob("*")):
             if f.suffix == ".jsonl":
                 logs.append((f.name, f.stat().st_size, f.read_text("utf-8")))
+            elif f.name.endswith(".jsonl.gz"):
+                logs.append((f.name, f.stat().st_size, gzip.decompress(f.read_bytes()).decode("utf-8")))
             elif f.suffix == ".pbf":
                 tiles += 1
                 tile_bytes += f.stat().st_size

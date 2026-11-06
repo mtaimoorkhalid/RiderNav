@@ -181,6 +181,21 @@ object RouteGeometry {
         return result
     }
 
+    /** Whether [p] lies inside the closed ring [ring] (ray casting). */
+    fun contains(ring: List<Point>, p: Point): Boolean {
+        var inside = false
+        var j = ring.size - 1
+        for (i in ring.indices) {
+            val a = ring[i]
+            val b = ring[j]
+            if ((a.latitude() > p.latitude()) != (b.latitude() > p.latitude()) &&
+                p.longitude() < (b.longitude() - a.longitude()) * (p.latitude() - a.latitude()) /
+                (b.latitude() - a.latitude()) + a.longitude()) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
     /** Compass bearing of [line] at the vertex nearest to [p]. */
     fun bearingNear(p: Point, line: List<Point>): Double {
         val i = line.indices.minByOrNull { distanceMeters(p, line[it]) } ?: return 0.0

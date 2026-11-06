@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lab: the rider's own app, with ride recording and experiments. -->
+<resources>
+    <string name="app_name">RiderNav Lab</string>
+</resources>

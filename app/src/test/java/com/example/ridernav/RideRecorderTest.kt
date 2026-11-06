@@ -84,6 +84,21 @@ class RideRecorderTest {
         assertEquals(listOf("session", "leg_start", "gps"), lines.map { it.getString("k") })
     }
 
+    @Test fun packsFinishedDaysButNotToday() {
+        val old = java.io.File(folder.root, "rides-2026-11-05.jsonl").apply {
+            writeText((1..500).joinToString("\n") { "{\"t\":$it,\"k\":\"gps\",\"lat\":59.3}" } + "\n")
+        }
+        val today = java.io.File(folder.root, "rides-2026-11-06.jsonl").apply { writeText("{\"k\":\"session\"}\n") }
+        val before = RideLog.read(old)
+        assertEquals(1, RideLog.compressFinishedDays(folder.root, "2026-11-06"))
+        val packed = java.io.File(folder.root, "rides-2026-11-05.jsonl.gz")
+        assertFalse(old.exists())
+        assertTrue(today.exists())
+        assertTrue(packed.length() < 2_000)
+        assertEquals(before.map { it.toString() }, RideLog.read(packed).map { it.toString() })
+        assertEquals(0, RideLog.compressFinishedDays(folder.root, "2026-11-06"))
+    }
+
     @Test fun appendsToTheSameDayFileAcrossAppStarts() {
         val now = 1_700_000_000_000L
         RideLog(folder.root, clock = { now }).apply { startLeg(JSONObject()); endLeg("closed"); close() }

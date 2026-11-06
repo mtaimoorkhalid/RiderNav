@@ -767,14 +767,19 @@ class MainActivity : ComponentActivity() {
             .map { it.id }
         if (buildingLayers.isEmpty()) return
         val reach = 4.0 * resources.displayMetrics.density
+        val cameraBefore = map.mapboxMap.cameraState
         map.mapboxMap.queryRenderedFeatures(
             RenderedQueryGeometry(ScreenBox(ScreenCoordinate(pixel.x - reach, pixel.y - reach),
                 ScreenCoordinate(pixel.x + reach, pixel.y + reach))),
             RenderedQueryOptions(buildingLayers, null)
         ) { result ->
-            val outline = result.value?.firstNotNullOfOrNull { found ->
-                found.queriedFeature.feature.geometry()?.takeIf { it is Polygon || it is MultiPolygon }
-            } ?: return@queryRenderedFeatures
+            val found = result.value?.firstOrNull { it.queriedFeature.feature.geometry() is Polygon ||
+                it.queriedFeature.feature.geometry() is MultiPolygon }
+            val outline = found?.queriedFeature?.feature?.geometry()
+            // Lab only: what the highlight saw, to find why it sometimes picks the wrong building.
+            model.noteBuildingHighlight(target, pixel.x, pixel.y, cameraBefore, map.mapboxMap.cameraState,
+                outline, found?.layers?.firstOrNull(), result.value?.size ?: 0)
+            if (outline == null) return@queryRenderedFeatures
             if (model.destination?.pin != target) return@queryRenderedFeatures
             map.mapboxMap.style?.getSourceAs<GeoJsonSource>(BUILDING_SOURCE)?.geometry(outline)
             highlightedFor = target
@@ -1707,7 +1712,7 @@ class MainActivity : ComponentActivity() {
                     Modifier.weight(1f), selected = model.avoidGravel, onClick = model::toggleAvoidGravel)
             }
             OfflineMapCard()
-            RideDataCard()
+            if (BuildConfig.RECORD_RIDES) RideDataCard()
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
             if (model.active) ControlTile("Repeat turn",
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
