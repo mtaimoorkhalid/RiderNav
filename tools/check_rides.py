@@ -67,8 +67,56 @@ def fmt(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def report_app_log(app_logs):
+    """Crashes, failures and timings from the app log (app-log-*.jsonl)."""
+    rows = []
+    for name, size, text in app_logs:
+        rows += parse(text)[0]
+    print("== App log: %d events in %d file(s)" % (len(rows), len(app_logs)))
+    by = defaultdict(list)
+    for r in rows:
+        by[r.get("k")].append(r)
+    for crash in by.get("crash", []):
+        print("CRASH", crash.get("error"), "(app %s)" % crash.get("app"))
+        print("   " + "\n   ".join(crash.get("stack", "").splitlines()[:6]))
+    fails = by.get("route_failed", [])
+    if fails:
+        print("Route requests failed: %d %s" % (len(fails), Counter(str(f.get("reasons")) [:80] for f in fails).most_common(3)))
+    routes = by.get("route", [])
+    for purpose in sorted({r.get("purpose") for r in routes}):
+        ms = [r["ms"] for r in routes if r.get("purpose") == purpose]
+        print("Route '%s': %d requests, median %.1f s, slowest %.1f s, offline %d" % (
+            purpose, len(ms), statistics.median(ms) / 1000, max(ms) / 1000,
+            sum(1 for r in routes if r.get("purpose") == purpose and r.get("router") != "ONLINE")))
+    fixes = by.get("fresh_fix", [])
+    if fixes:
+        ms = [f["ms"] for f in fixes]
+        print("Fresh GPS before planning: %d, median %.1f s, slowest %.1f s, none found %d" % (
+            len(fixes), statistics.median(ms) / 1000, max(ms) / 1000, sum(1 for f in fixes if not f.get("found"))))
+    shown = [r["sinceOpen"] for r in by.get("routes_shown", []) if r.get("sinceOpen") is not None]
+    if shown:
+        print("Uber Open -> route on screen: median %.1f s, slowest %.1f s" % (statistics.median(shown) / 1000, max(shown) / 1000))
+    tracks = by.get("tracks", [])
+    if tracks:
+        print("Cycle-track check: %s, median %.1f s" % (dict(Counter(t.get("outcome") for t in tracks)),
+                                                        statistics.median(t["ms"] for t in tracks) / 1000))
+    if by.get("replan"):
+        print("Stale-point replans: %d" % len(by["replan"]))
+    shownx = [r for r in by.get("cross_here_result", []) if r.get("shown")]
+    if by.get("cross_here_check"):
+        print("Cross here: %d loops checked, %d shown" % (len(by["cross_here_check"]), len(shownx)))
+    for kind in ("http_failed", "tile_failed", "low_memory"):
+        if by.get(kind):
+            print("%s: %d" % (kind, len(by[kind])))
+    print()
+
+
 def main(path):
     logs, tiles, tile_bytes = load(path)
+    app_logs = [entry for entry in logs if entry[0].split("/")[-1].startswith("app-log-")]
+    logs = [entry for entry in logs if not entry[0].split("/")[-1].startswith("app-log-")]
+    if app_logs:
+        report_app_log(app_logs)
     if not logs:
         print("No ride logs found.")
         return

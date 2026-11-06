@@ -99,6 +99,19 @@ class RideRecorderTest {
         assertEquals(0, RideLog.compressFinishedDays(folder.root, "2026-11-06"))
     }
 
+    @Test fun appLogHasItsOwnFileAndIsPackedToo() {
+        val now = 1_700_000_000_000L
+        RideLog(folder.root, clock = { now }, prefix = "app-log").apply {
+            write("route", JSONObject().put("ms", 812), always = true)
+            close()
+        }
+        val file = folder.root.listFiles()!!.single()
+        assertTrue(file.name.startsWith("app-log-"))
+        assertEquals(listOf("session", "route"), RideLog.read(file).map { it.getString("k") })
+        assertEquals(1, RideLog.compressFinishedDays(folder.root, "2099-01-01"))
+        assertTrue(folder.root.listFiles()!!.single().name.endsWith(".jsonl.gz"))
+    }
+
     @Test fun appendsToTheSameDayFileAcrossAppStarts() {
         val now = 1_700_000_000_000L
         RideLog(folder.root, clock = { now }).apply { startLeg(JSONObject()); endLeg("closed"); close() }

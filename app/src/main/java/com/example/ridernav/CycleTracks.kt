@@ -223,7 +223,11 @@ class CycleTrackMap(private val token: String, context: Context) {
         try {
             connection.connectTimeout = 5000
             connection.readTimeout = 8000
-            if (connection.responseCode !in 200..299) throw IllegalStateException("HTTP ${connection.responseCode}")
+            if (connection.responseCode !in 200..299) {
+                AppLog.error("tile_failed", org.json.JSONObject().put("tile", "$ZOOM/$x/$y").put("code", connection.responseCode),
+                    withSystemLog = false)
+                throw IllegalStateException("HTTP ${connection.responseCode}")
+            }
             val raw = connection.inputStream.use { it.readBytes() }
             // Tiles may arrive still gzipped; unpack them so the cached copy is plain.
             return if (raw.size > 2 && raw[0] == 0x1f.toByte() && raw[1] == 0x8b.toByte())

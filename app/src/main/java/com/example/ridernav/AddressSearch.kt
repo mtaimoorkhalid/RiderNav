@@ -295,12 +295,21 @@ class AddressSearch(private val token: String, context: Context) {
 
     private fun request(url: String): JSONObject {
         val connection = URL(url).openConnection() as HttpURLConnection
+        val started = System.currentTimeMillis()
+        // For the app log: which Mapbox service, never the token or the address searched for.
+        val service = URL(url).path.split('/').filter { it.isNotBlank() }.take(3).joinToString("/")
         try {
             connection.connectTimeout = 8000
             connection.readTimeout = 10000
             connection.requestMethod = "GET"
-            val code = connection.responseCode
+            val code = runCatching { connection.responseCode }.getOrElse { error ->
+                AppLog.error("http_failed", org.json.JSONObject().put("service", service).put("error", error.toString())
+                    .put("ms", System.currentTimeMillis() - started), withSystemLog = false)
+                throw error
+            }
             if (code !in 200..299) {
+                AppLog.error("http_failed", org.json.JSONObject().put("service", service).put("code", code)
+                    .put("ms", System.currentTimeMillis() - started), withSystemLog = false)
                 throw IllegalStateException(when (code) {
                     401 -> "Mapbox rejected the access token."
                     403 -> "Address search is unavailable for this Mapbox account/token."

@@ -324,6 +324,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(applicationContext)
+        AppLog.event("app_start", org.json.JSONObject().put("restored", savedInstanceState != null))
         model = ViewModelProvider(
             this, ViewModelProvider.AndroidViewModelFactory.getInstance(application)
         )[RiderViewModel::class.java]
@@ -428,6 +430,10 @@ class MainActivity : ComponentActivity() {
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_OFFLINE_DOWNLOAD") {
             model.downloadOfflineMap()
             return
+        }
+        // Debug builds only: a deliberate crash, to check the app log catches it.
+        if (debuggable && intent?.action == "com.example.ridernav.DEBUG_CRASH") {
+            throw IllegalStateException("Test crash from the PC (DEBUG_CRASH)")
         }
         if (debuggable && intent?.action == "com.example.ridernav.DEBUG_REOPEN_ALL") {
             model.clearClosedPaths()
@@ -798,6 +804,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Level 20 only means the screen was hidden; anything else is real memory pressure.
+        if (level != TRIM_MEMORY_UI_HIDDEN) AppLog.event("low_memory", org.json.JSONObject().put("level", level))
+    }
+
     override fun onStart() {
         super.onStart()
         screenVisible = true
@@ -809,6 +821,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         screenVisible = false
         model.noteAppState("background")
+        AppLog.flush()
         lastAppliedLocationRevision = -1L
         lastLocationAnimationAt = 0L
         map.location.removeOnIndicatorPositionChangedListener(positionListener)

@@ -31,7 +31,7 @@ import java.util.zip.ZipOutputStream
  * at most those seconds (and at worst leaves one cut-off last line, which readers skip).
  */
 class RideLog(private val dir: File, private val header: () -> JSONObject = { JSONObject() },
-              private val clock: () -> Long = System::currentTimeMillis) {
+              private val clock: () -> Long = System::currentTimeMillis, private val prefix: String = "rides") {
     private val writer = Executors.newSingleThreadScheduledExecutor { Thread(it, "ride-log").apply { isDaemon = true } }
     private var out: BufferedWriter? = null
     private var outDay = ""
@@ -72,7 +72,7 @@ class RideLog(private val dir: File, private val header: () -> JSONObject = { JS
                 val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
                 if (day != outDay || out == null) {
                     out?.close()
-                    val file = File(dir, "rides-$day.jsonl")
+                    val file = File(dir, "$prefix-$day.jsonl")
                     out = FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8)
                     outDay = day
                     // Each new file (and each app start) says which app and schema wrote what follows.
@@ -112,12 +112,13 @@ class RideLog(private val dir: File, private val header: () -> JSONObject = { JS
             GZIPInputStream(file.inputStream()).bufferedReader(Charsets.UTF_8).use { it.readLines() }
 
         /**
-         * Gzips every day file except [today]'s: about 22 MB a day becomes 2-3 MB.
+         * Gzips every day file (ride data and app log) except [today]'s: about 22 MB a
+         * day of ride data becomes 2-3 MB.
          * The original is only deleted once the packed copy reads back with the same lines.
          */
         fun compressFinishedDays(dir: File, today: String): Int {
             var packed = 0
-            dir.listFiles { f -> f.name.startsWith("rides-") && f.name.endsWith(".jsonl") && f.name != "rides-$today.jsonl" }
+            dir.listFiles { f -> f.name.endsWith(".jsonl") && !f.name.endsWith("-$today.jsonl") }
                 .orEmpty().forEach { plain ->
                     val tmp = File(dir, plain.name + ".gz.tmp")
                     val gz = File(dir, plain.name + ".gz")
@@ -274,7 +275,8 @@ class RideRecorder(private val context: Context, private val full: Boolean = tru
 
     /** "N legs · X MB" for the controls sheet. */
     fun summary(): String {
-        val logs = dir.listFiles { f -> f.name.endsWith(".jsonl") || f.name.endsWith(".jsonl.gz") }.orEmpty()
+        val logs = dir.listFiles { f -> f.name.startsWith("rides-") &&
+            (f.name.endsWith(".jsonl") || f.name.endsWith(".jsonl.gz")) }.orEmpty()
         val bytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         val legs = logs.sumOf { file -> runCatching { RideLog.lines(file).count { "\"k\":\"leg_start\"" in it } }.getOrDefault(0) }
         return "$legs legs · ${"%.1f".format(Locale.UK, bytes / 1_000_000.0)} MB"

@@ -90,6 +90,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Where the current destination came from: shared (another app), typed, or queued. */
     private var addressSource = "typed"
     private var lastProgressState: RouteProgressState? = null
+    /** When the last address arrived from another app, for the app log's timings. */
+    private var openedAt = 0L
+    private fun sinceOpen(): Long? = (System.currentTimeMillis() - openedAt).takeIf { openedAt > 0 && it < 600_000 }
     /** Closes the trip 5 s after arriving, as ✕ would. */
     private val speed = SpeedReading()
     /** The phone's own direction of travel and speed from the last GPS fix. */
@@ -372,6 +375,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     fun openExternal(raw: String, startWhenReady: Boolean = false) {
         if (closed) return
         recorder.write("address_in", JSONObject().put("raw", raw).put("riding", active), always = true)
+        openedAt = System.currentTimeMillis()
+        AppLog.event("open", JSONObject().put("riding", active)
+            .put("kind", raw.substringBefore(':').take(12).takeIf { ':' in raw } ?: "text"))
         status = "Reading shared address…"
         scope.launch {
             try {
@@ -673,7 +679,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         // the app sat in the background), so get a fresh fix first.
         status = "Getting your position…"
         scope.launch {
+            val fixStarted = System.currentTimeMillis()
             val fix = if (hasLocationPermission()) runCatching { freshFix.get() }.getOrNull() else null
+            AppLog.event("fresh_fix", JSONObject().put("ms", System.currentTimeMillis() - fixStarted)
+                .put("found", fix != null).put("acc", fix?.accuracy?.toDouble()).put("provider", fix?.provider)
+                .put("moving", fix?.let { it.hasSpeed() && it.speed >= 2f }).put("sinceOpen", sinceOpen()))
             if (serial != routeSerial || closed) return@launch
             val here = fix?.let { Point.fromLngLat(it.longitude, it.latitude) } ?: origin
             if (here == null) {
@@ -743,6 +753,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = if (usable.isEmpty()) "This route passes a path you marked closed."
             else "Choose a route, then tap Start navigation."
         chosenRoute?.let { findCrossHere(it) }
+        AppLog.event("routes_shown", JSONObject().put("routes", routes.size).put("sinceOpen", sinceOpen())
+            .put("meters", routes.firstOrNull()?.directionsRoute?.distance()))
         if (startWhenReady || fromGps) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
     }
 
@@ -754,11 +766,14 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun preferTracks(origin: Point, found: List<NavigationRoute>): List<NavigationRoute> {
         val main = found.firstOrNull() ?: return found
         if (main.directionsRoute.routeOptions()?.coordinatesList()?.size != 2) return found
-        return withTimeoutOrNull(8_000) {
+        val started = System.currentTimeMillis()
+        var stretchCount = 0
+        val result = withTimeoutOrNull(8_000) {
             val line = routeLine(main)
             val ways = runCatching { trackMap.waysAlong(line) }.getOrNull() ?: return@withTimeoutOrNull found
             val stretches = withContext(Dispatchers.Default) { TrackPreference.stretches(line, ways) }
                 .take(MAX_TRACK_POINTS)
+            stretchCount = stretches.size
             if (stretches.isEmpty()) return@withTimeoutOrNull found
             suspend fun attempt(picked: List<TrackStretch>): NavigationRoute? {
                 val end = picked.lastOrNull { it.atEnd }
@@ -780,7 +795,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 listOf(better) + found.drop(1)
             }
-        } ?: found
+        }
+        // Whether the cycle-track check helped, and what it cost (app log).
+        AppLog.event("tracks", JSONObject().put("ms", System.currentTimeMillis() - started)
+            .put("stretches", stretchCount)
+            .put("outcome", when { result == null -> "timeout"; result.first() != main -> "kept"
+                stretchCount == 0 -> "none"; else -> "rejected" })
+            .put("baseSeconds", main.directionsRoute.duration())
+            .put("newSeconds", result?.firstOrNull()?.takeIf { it != main }?.directionsRoute?.duration()))
+        return result ?: found
     }
 
     private fun goodTrackRoute(candidate: NavigationRoute, base: NavigationRoute, origin: Point): Boolean =
@@ -802,8 +825,10 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val start = if (TrackPreference.onlyTrackPoints(coordinates.drop(1).dropLast(1), trackViaPoints)) {
                 val target = destination ?: return@launch
                 val heading = options?.bearingsList()?.firstOrNull()?.angle()
-                runCatching { planner.routes(origin, coordinates.last(), target.streetAddress, originBearing = heading) }
-                    .getOrNull()?.filter { !blocked(it) }?.takeIf { it.isNotEmpty() } ?: found
+                (runCatching { planner.routes(origin, coordinates.last(), target.streetAddress, originBearing = heading,
+                    purpose = "replan") }.getOrNull()?.filter { !blocked(it) }?.takeIf { it.isNotEmpty() } ?: found)
+                    .also { fresh -> AppLog.event("replan", JSONObject().put("staleMeters", route.directionsRoute.distance())
+                        .put("freshMeters", fresh.first().directionsRoute.distance()).put("replaced", fresh !== found)) }
             } else found
             val result = preferTracks(origin, start)
             if (result.first() != route && active && !closed && !avoiding && routes.firstOrNull()?.id == route.id) {
@@ -960,9 +985,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val travelled = latestProgress?.distanceTraveled?.toDouble() ?: 0.0
             val pass = withContext(Dispatchers.Default) { RouteLoops.findSelfPass(line, startAlong = travelled) }
                 ?: return@launch
+            AppLog.event("cross_here_check", JSONObject().put("skip", pass.skippedMeters).put("gap", pass.gapMeters))
             val middle = Point.fromLngLat((pass.from.longitude() + pass.to.longitude()) / 2,
                 (pass.from.latitude() + pass.to.latitude()) / 2)
             val (crosswalks, signals) = runCatching { addresses.crossingsNear(middle) }.getOrNull() ?: return@launch
+            AppLog.event("cross_here_crossings", JSONObject().put("crosswalks", crosswalks.size).put("signals", signals.size))
             if (crosswalks.isEmpty() || crossHereRoute != route.id) return@launch
             val speed = route.directionsRoute.distance() / route.directionsRoute.duration().coerceAtLeast(1.0)
             val options = withContext(Dispatchers.Default) {
@@ -977,6 +1004,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val walked = runCatching { addresses.walkingPath(listOf(link.from, link.crossing, link.to)) }.getOrNull()
             val walk = walked?.let { listOf(link.from) + it.first + link.to } ?: listOf(link.from, link.crossing, link.to)
             val saved = if (walked == null) guess else link.skippedMeters / speed - walked.second / WALK_SPEED
+            AppLog.event("cross_here_result", JSONObject().put("guessSeconds", guess).put("savedSeconds", saved)
+                .put("walked", walked?.second).put("shown", saved >= 60.0 && crossHereRoute == route.id))
             if (saved < 60.0 || crossHereRoute != route.id) return@launch
             crossHere = CrossHere(link.from, link.crossing, link.to, walk, link.fromAlong, link.skippedMeters, saved)
             recorder.event("cross_here", JSONObject().put("route", route.id).put("crossing", link.crossing.json())
@@ -1164,6 +1193,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         startLeg(route, practice)
+        AppLog.event("ride_start", JSONObject().put("practice", practice).put("sinceOpen", sinceOpen()))
         try {
             navigation.setNavigationRoutes(listOf(route) + routes.filter { it != route })
             if (practice) {
@@ -1291,6 +1321,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             .put("by", arrivedBy)
             .put("at", currentPoint?.json())
             .put("remaining", latestProgress?.distanceRemaining?.toDouble()))
+        AppLog.event("ride_end", JSONObject().put("reason", reason).put("by", arrivedBy))
         arrival = null
         speedTicker?.cancel()
         speedTicker = null
