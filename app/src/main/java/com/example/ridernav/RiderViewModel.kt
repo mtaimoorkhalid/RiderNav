@@ -91,6 +91,13 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private var lastProgressState: RouteProgressState? = null
     /** Closes the trip 5 s after arriving, as ✕ would. */
     private val speed = SpeedReading()
+    /** The phone's own direction of travel and speed from the last GPS fix. */
+    var rawCourse: Double? = null
+        private set
+    var rawSpeed: Double? = null
+        private set
+    var rawAt = 0L
+        private set
     private var speedTicker: Job? = null
     /** Speed for the bubble during a ride, in whole km/h; null shows "–". */
     var speedKmh by mutableStateOf<Int?>(null)
@@ -252,6 +259,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         override fun onNewRawLocation(rawLocation: Location) {
             if (!active || closed) return
             speed.update(rawLocation.speed, rawLocation.horizontalAccuracy, System.currentTimeMillis())
+            rawCourse = rawLocation.bearing?.takeIf { (rawLocation.horizontalAccuracy ?: 0.0) <= 25.0 }
+            rawSpeed = rawLocation.speed
+            rawAt = System.currentTimeMillis()
             speedKmh = speed.kmh(System.currentTimeMillis())
         }
         override fun onNewLocationMatcherResult(locationMatcherResult: LocationMatcherResult) {

@@ -179,6 +179,7 @@ class MainActivity : ComponentActivity() {
     private var routeGeometry: List<Point> = emptyList()
     private var smoothBearing: Double? = null
     private var arrowBearing: Double? = null
+    private val travelDirection = TravelDirection()
     /** A recenter glide in progress: the camera blends from where it was into following the rider. */
     private var glide: ValueAnimator? = null
     private var glideFrom: com.mapbox.maps.CameraState? = null
@@ -1102,14 +1103,18 @@ class MainActivity : ComponentActivity() {
             interpolator = LinearInterpolator()
         }
         // The arrow points a little way ahead along the route and eases between fixes, so a
-        // quick right-then-left doesn't flip it back and forth. Off the route it uses the GPS course.
+        // quick right-then-left doesn't flip it back and forth. Off the route it uses the GPS course,
+        // and also when the rider is clearly riding the other way.
         val raw = result.enhancedLocation
-        val target = lookAheadBearing(Point.fromLngLat(raw.longitude, raw.latitude), ARROW_LOOK_AHEAD_METERS)
-            ?: raw.bearing
+        val ahead = lookAheadBearing(Point.fromLngLat(raw.longitude, raw.latitude), ARROW_LOOK_AHEAD_METERS)
+        val fresh = System.currentTimeMillis() - model.rawAt < 3_000
+        val target = travelDirection.choose(ahead, model.rawCourse.takeIf { fresh },
+            model.rawSpeed.takeIf { fresh }, System.currentTimeMillis()) ?: raw.bearing
+        val turnedRound = ahead != null && target != ahead
         val previous = arrowBearing
         val bearing = when {
             target == null -> previous
-            previous == null || animationMillis == 0L -> target
+            previous == null || animationMillis == 0L || turnedRound -> target
             else -> (previous + angleBetween(previous, target) * 0.6).mod(360.0)
         }
         arrowBearing = bearing
