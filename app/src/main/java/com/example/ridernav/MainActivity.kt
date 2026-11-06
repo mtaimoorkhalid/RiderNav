@@ -180,6 +180,8 @@ class MainActivity : ComponentActivity() {
     private var smoothBearing: Double? = null
     private var arrowBearing: Double? = null
     private val travelDirection = TravelDirection()
+    /** The same rule for the map's rotation, checked every frame. */
+    private val cameraDirection = TravelDirection()
     /** A recenter glide in progress: the camera blends from where it was into following the rider. */
     private var glide: ValueAnimator? = null
     private var glideFrom: com.mapbox.maps.CameraState? = null
@@ -1155,7 +1157,10 @@ class MainActivity : ComponentActivity() {
         val seconds = if (lastFollowFrame == 0L) 0.016 else ((now - lastFollowFrame) / 1000.0).coerceIn(0.0, 0.1)
         lastFollowFrame = now
         val camera = map.mapboxMap.cameraState
-        val target = lookAheadBearing(point) ?: renderedBearing ?: camera.bearing
+        // Along the route ahead, or the way the rider is really going once clearly turned round.
+        val fresh = System.currentTimeMillis() - model.rawAt < 3_000
+        val target = cameraDirection.choose(lookAheadBearing(point), model.rawCourse.takeIf { fresh },
+            model.rawSpeed.takeIf { fresh }, System.currentTimeMillis()) ?: renderedBearing ?: camera.bearing
         val from = glideFrom
         val progress = glide?.animatedValue as? Float
         if (from != null && progress != null) {
