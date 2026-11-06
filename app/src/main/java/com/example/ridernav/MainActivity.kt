@@ -294,7 +294,17 @@ class MainActivity : ComponentActivity() {
         if (startAfterNotificationPrompt) {
             startAfterNotificationPrompt = false
             model.start()
-        }
+        } else askForStepsOnce()
+    }
+    private val stepsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
+    /** Lab only, asked once ever: the step detector tells walking from riding in the ride data. */
+    private fun askForStepsOnce() {
+        val prefs = getSharedPreferences("rider", MODE_PRIVATE)
+        if (!BuildConfig.RECORD_RIDES || Build.VERSION.SDK_INT < 29 || prefs.getBoolean("stepsAsked", false) ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) return
+        prefs.edit().putBoolean("stepsAsked", true).apply()
+        stepsPermission.launch(Manifest.permission.ACTIVITY_RECOGNITION)
     }
     private val speechInput = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -869,7 +879,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notificationAsked = true
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        } else askForStepsOnce()
     }
     private fun copyAddress(address: RiderAddress) {
         getSystemService(ClipboardManager::class.java)

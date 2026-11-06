@@ -1201,7 +1201,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         val leg = progress.currentLegProgress
         val step = leg?.currentStepProgress
         legIndex = leg?.legIndex ?: 0
-        stepIndex = step?.stepIndex ?: 0
+        val newStep = step?.stepIndex ?: 0
+        if (newStep != stepIndex || (leg?.legIndex ?: 0) != legIndex || lastProgressState == null) {
+            // Each new instruction, so the data shows where a turn was missed or ignored.
+            val next = leg?.upcomingStep?.maneuver()
+            recorder.write("step", JSONObject().put("index", newStep).put("travelled", progress.distanceTraveled.toDouble())
+                .put("type", next?.type()).put("modifier", next?.modifier()).put("instruction", next?.instruction())
+                .put("at", next?.location()?.json()).put("street", leg?.upcomingStep?.name()))
+        }
+        stepIndex = newStep
         val upcoming = leg?.upcomingStep
         val maneuver = upcoming?.maneuver()
         val offRoute = progress.currentState == RouteProgressState.OFF_ROUTE

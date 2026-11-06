@@ -193,6 +193,7 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
     private val tilesDir = File(dir, "tiles")
     private val log by lazy { RideLog(dir, header = ::header) }
     private val gps = GpsTap(context) { fix -> log.write("gps", fix.toJson()) }
+    private val sensors = RideSensors(context) { kind, fields -> log.write(kind, fields) }
     private val archivedTiles = HashSet<String>()
 
     val legOpen: Boolean get() = enabled && log.legId != null
@@ -215,10 +216,12 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
         if (!enabled) return
         log.startLeg(fields)
         if (listenToGps) gps.start() else gps.stop()
+        sensors.start()
     }
 
     fun endLeg(reason: String, fields: JSONObject = JSONObject()) {
         if (!legOpen) return
+        sensors.stop()
         log.endLeg(reason, fields)
         gps.stop()
     }
@@ -272,6 +275,7 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
 
     fun close() {
         gps.stop()
+        sensors.stop()
         if (enabled) log.close()
     }
 }
