@@ -90,6 +90,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private var addressSource = "typed"
     private var lastProgressState: RouteProgressState? = null
     /** Closes the trip 5 s after arriving, as ✕ would. */
+    private val speed = SpeedReading()
+    private var speedTicker: Job? = null
+    /** Speed for the bubble during a ride, in whole km/h; null shows "–". */
+    var speedKmh by mutableStateOf<Int?>(null)
+        private set
     private val arrivalClose = AutoCloser(scope, ARRIVAL_CLOSE_MILLIS) { if (!active && arrived) clearRoute() }
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
@@ -241,7 +246,11 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     val followPitch: Double get() = if (nearArrival) 15.0 else 40.0
 
     private val locationObserver = object : LocationObserver {
-        override fun onNewRawLocation(rawLocation: Location) {}
+        override fun onNewRawLocation(rawLocation: Location) {
+            if (!active || closed) return
+            speed.update(rawLocation.speed, rawLocation.horizontalAccuracy, System.currentTimeMillis())
+            speedKmh = speed.kmh(System.currentTimeMillis())
+        }
         override fun onNewLocationMatcherResult(locationMatcherResult: LocationMatcherResult) {
             if (!active || closed) return
             matcher = locationMatcherResult
@@ -1066,6 +1075,16 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         status = "Starting navigation…"
         guidance = RiderGuidance(road = destination?.streetAddress.orEmpty(), remaining = routeSummary(route))
         buzzer.reset()
+        speed.reset()
+        speedKmh = null
+        // Once a second, so the bubble falls back to "–" when GPS fixes stop (e.g. in a tunnel).
+        speedTicker?.cancel()
+        speedTicker = scope.launch {
+            while (true) {
+                delay(1_000)
+                speedKmh = speed.kmh(System.currentTimeMillis())
+            }
+        }
         startLeg(route, practice)
         try {
             navigation.setNavigationRoutes(listOf(route) + routes.filter { it != route })
@@ -1186,6 +1205,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             .put("at", currentPoint?.json())
             .put("remaining", latestProgress?.distanceRemaining?.toDouble()))
         arrival = null
+        speedTicker?.cancel()
+        speedTicker = null
+        speedKmh = null
         clearCrossHere()
         active = false
         following = false

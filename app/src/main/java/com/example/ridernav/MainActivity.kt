@@ -1459,6 +1459,9 @@ class MainActivity : ComponentActivity() {
                 if (!landscape) MapControl(if (model.voiceEnabled) "Mute voice" else "Enable voice",
                     if (model.voiceEnabled) Control.SOUND else Control.MUTED, model::toggleVoice,
                     modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = bottomDp + 38.dp))
+                // Speed: above the left-hand buttons in portrait, bottom left in landscape.
+                if (model.active) SpeedBubble(model.speedKmh, Modifier.align(Alignment.BottomStart)
+                    .padding(start = 6.dp, bottom = if (landscape) 14.dp else bottomDp + 142.dp))
                 // Construction: one tap marks the path ahead closed and finds a way around it.
                 if (!landscape && model.active) MapControl("Path closed ahead", Control.CLOSED, model::reportPathClosed,
                     modifier = Modifier.align(Alignment.BottomStart).padding(start = 10.dp, bottom = bottomDp + 90.dp),
@@ -2092,6 +2095,20 @@ class MainActivity : ComponentActivity() {
                     if (subtitle.isNotBlank()) Text(subtitle, fontSize = 14.sp, color = Muted,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+            }
+        }
+    }
+
+    @Composable
+    private fun SpeedBubble(kmh: Int?, modifier: Modifier) {
+        val fast = SpeedReading.tooFast(kmh)
+        Surface(modifier = modifier.size(50.dp).semantics { contentDescription = "Speed ${kmh ?: "unknown"} km/h" },
+            shape = CircleShape, color = if (fast) Color(0xFFF08A24) else Color.White,
+            contentColor = if (fast) Color.White else Ink, shadowElevation = 4.dp) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                Text(kmh?.toString() ?: "–", fontSize = 20.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+                Text("km/h", fontSize = 9.sp, lineHeight = 9.sp,
+                    color = if (fast) Color.White else Muted)
             }
         }
     }
