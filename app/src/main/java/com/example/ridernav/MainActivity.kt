@@ -1126,6 +1126,9 @@ class MainActivity : ComponentActivity() {
             bearingTransitionOptions = transition
         )
     }
+    /** The floating window is small, so it shows a bit more around the rider. */
+    private fun followZoom(): Double = model.followZoom - if (inPip) PIP_ZOOM_OUT else 0.0
+
     private fun followRenderedPosition() {
         val point = renderedPoint ?: return
         if (!model.active || !model.following || !screenVisible || !styleReady) return
@@ -1148,7 +1151,7 @@ class MainActivity : ComponentActivity() {
             map.mapboxMap.setCamera(CameraOptions.Builder()
                 .center(Point.fromLngLat(from.center.longitude() + (point.longitude() - from.center.longitude()) * t,
                     from.center.latitude() + (point.latitude() - from.center.latitude()) * t))
-                .zoom(from.zoom + (model.followZoom - from.zoom) * t)
+                .zoom(from.zoom + (followZoom() - from.zoom) * t)
                 .pitch(from.pitch + (model.followPitch - from.pitch) * t)
                 .padding(blend(from.padding, followInsets(), t))
                 .bearing(bearing).build())
@@ -1160,7 +1163,7 @@ class MainActivity : ComponentActivity() {
         smoothBearing = bearing
         val viewEase = 1 - exp(-seconds / 0.9)
         map.mapboxMap.setCamera(CameraOptions.Builder().center(point)
-            .zoom(camera.zoom + (model.followZoom - camera.zoom) * viewEase)
+            .zoom(camera.zoom + (followZoom() - camera.zoom) * viewEase)
             .pitch(camera.pitch + (model.followPitch - camera.pitch) * viewEase)
             .padding(followInsets())
             .bearing(bearing).build())
@@ -1387,15 +1390,15 @@ class MainActivity : ComponentActivity() {
                         .onSizeChanged { topHeight = it.height },
                         color = Color.White, contentColor = Ink, shadowElevation = 2.dp) {
                         val guidance = model.guidance
-                        Row(Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        // One line, so the small window keeps as much map as possible.
+                        Row(Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically) {
-                            TurnIcon(guidance.sign, Ink, Modifier.size(26.dp))
-                            Column(Modifier.padding(start = 8.dp)) {
-                                if (guidance.turnDistance.isNotBlank()) Text(guidance.turnDistance,
-                                    fontSize = 14.sp, fontWeight = FontWeight.Bold, lineHeight = 16.sp)
-                                Text(guidance.road.ifBlank { guidance.instruction }, fontSize = 12.sp,
-                                    lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
+                            TurnIcon(guidance.sign, Ink, Modifier.size(18.dp))
+                            if (guidance.turnDistance.isNotBlank()) Text(guidance.turnDistance,
+                                Modifier.padding(start = 5.dp), fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                lineHeight = 15.sp, maxLines = 1, softWrap = false)
+                            Text(guidance.road.ifBlank { guidance.instruction }, Modifier.padding(start = 5.dp),
+                                fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     // Address and distance left; a long address is cut, the distance never is.
@@ -2285,6 +2288,9 @@ private fun bearingBetween(a: Point, b: Point): Double {
 }
 
 /** The shortest turn from [from] to [to], between -180 and 180 degrees. */
+/** How many zoom levels further out the floating window follows the rider. */
+private const val PIP_ZOOM_OUT = 1.0
+
 private fun angleBetween(from: Double, to: Double): Double = ((to - from + 540.0).mod(360.0)) - 180.0
 
 /** Zoom-based size curve for the maneuver arrow, the same shape the Mapbox SDK uses. */
