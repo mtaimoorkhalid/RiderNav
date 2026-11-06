@@ -95,6 +95,9 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Speed for the bubble during a ride, in whole km/h; null shows "–". */
     var speedKmh by mutableStateOf<Int?>(null)
         private set
+    /** Metres left on the ride, for the floating window. */
+    var remainingMeters by mutableStateOf<Double?>(null)
+        private set
     private val arrivalClose = AutoCloser(scope, ARRIVAL_CLOSE_MILLIS) { if (!active && arrived) clearRoute() }
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
@@ -1119,6 +1122,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun updateProgress(progress: RouteProgress) {
         latestProgress = progress
+        remainingMeters = progress.distanceRemaining.toDouble()
         val leg = progress.currentLegProgress
         val step = leg?.currentStepProgress
         legIndex = leg?.legIndex ?: 0
@@ -1208,6 +1212,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         speedTicker?.cancel()
         speedTicker = null
         speedKmh = null
+        remainingMeters = null
         clearCrossHere()
         active = false
         following = false

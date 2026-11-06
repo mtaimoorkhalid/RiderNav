@@ -1372,8 +1372,8 @@ class MainActivity : ComponentActivity() {
                 val cardWidth = if (landscape) Modifier.widthIn(max = 360.dp) else Modifier.fillMaxWidth()
                 AndroidView(factory = { map }, modifier = Modifier.matchParentSize())
                 if (inPip) {
-                    // Floating window: only the map and a compact next-turn strip.
-                    LaunchedEffect(Unit) { bottomHeight = 0 }
+                    // Floating window: the map, a compact next-turn strip, and where the ride is going.
+                    if (!model.active) LaunchedEffect(Unit) { bottomHeight = 0 }
                     DisposableEffect(Unit) {
                         map.compass.updateSettings { enabled = false }
                         onDispose { map.compass.updateSettings { enabled = true } }
@@ -1390,6 +1390,20 @@ class MainActivity : ComponentActivity() {
                                     fontSize = 14.sp, fontWeight = FontWeight.Bold, lineHeight = 16.sp)
                                 Text(guidance.road.ifBlank { guidance.instruction }, fontSize = 12.sp,
                                     lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    // Address and distance left; a long address is cut, the distance never is.
+                    if (model.active) Surface(Modifier.fillMaxWidth().align(Alignment.BottomStart)
+                        .onSizeChanged { bottomHeight = it.height },
+                        color = Ink, contentColor = Color.White) {
+                        Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(model.destination?.streetAddress.orEmpty(), Modifier.weight(1f, fill = false),
+                                fontSize = 12.sp, lineHeight = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            model.remainingMeters?.let { meters ->
+                                Text(" · " + formatDistance(meters), fontSize = 12.sp, lineHeight = 14.sp,
+                                    fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                             }
                         }
                     }
