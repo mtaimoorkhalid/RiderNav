@@ -61,6 +61,15 @@ class TrackPreferenceTest {
         assertEquals(300.0, RouteGeometry.distanceMeters(start, stretch.trackPoint), 40.0)
     }
 
+    @Test fun recognisesRoutesHeldOnlyByCycleTrackPoints() {
+        val track = listOf(east(start, 100.0), east(start, 300.0))
+        assertTrue(TrackPreference.onlyTrackPoints(listOf(east(start, 100.5)), track))
+        assertTrue(TrackPreference.onlyTrackPoints(track, track))
+        // A closed-path detour point is not RiderNav's track point: keep it.
+        assertFalse(TrackPreference.onlyTrackPoints(listOf(east(start, 100.0), north(start, 80.0)), track))
+        assertFalse(TrackPreference.onlyTrackPoints(emptyList(), track))
+    }
+
     @Test fun readsLinesAndTagsFromAVectorTile() {
         val z = 15
         val (x, y) = VectorTiles.tileOf(start, z)

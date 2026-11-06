@@ -29,13 +29,17 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
         onReady: (List<NavigationRoute>) -> Unit,
         onError: (String) -> Unit,
         onCancelled: () -> Unit = {},
-        vias: List<Point> = emptyList()
+        vias: List<Point> = emptyList(),
+        originBearing: Double? = null
     ): Long {
         val options = RouteOptions.builder()
             .applyDefaultNavigationOptions(DirectionsCriteria.PROFILE_CYCLING)
             .profile(DirectionsCriteria.PROFILE_CYCLING)
             .coordinatesList(listOf(origin) + vias + destination)
             .apply {
+                // Moving riders start the way they're heading, not back the other way.
+                if (originBearing != null) bearingsList(listOf(Bearing.builder().angle(originBearing).degrees(45.0).build()) +
+                    vias.map { null } + listOf(null))
                 if (vias.isNotEmpty()) {
                     waypointIndicesList(listOf(0, vias.size + 1))
                     // Cycling routes may turn back at a forced point by default, which made detours
@@ -120,13 +124,13 @@ class BikeRoutePlanner(private val navigation: MapboxNavigation) {
 
     /** The same request as a suspend call, for trying several detours at once. */
     suspend fun routes(origin: Point, destination: Point, destinationName: String,
-                       vias: List<Point> = emptyList()): List<NavigationRoute> =
+                       vias: List<Point> = emptyList(), originBearing: Double? = null): List<NavigationRoute> =
         suspendCancellableCoroutine { continuation ->
             val id = requestRoutes(origin, destination, "Current location", destinationName,
                 onReady = { if (continuation.isActive) continuation.resume(it) },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
                 onCancelled = { if (continuation.isActive) continuation.resume(emptyList()) },
-                vias = vias)
+                vias = vias, originBearing = originBearing)
             continuation.invokeOnCancellation { navigation.cancelRouteRequest(id) }
         }
 }

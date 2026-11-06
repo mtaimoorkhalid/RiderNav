@@ -79,6 +79,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val buzzer = TurnBuzzer(application)
     private val addresses = AddressSearch(token, application)
     private val trackMap = CycleTrackMap(token, application)
+    private val freshFix = FreshFix(application)
     /** The ride log for learning from the rider. */
     private val recorder = RideRecorder(application)
     private var arrival: ArrivalDetector? = null
@@ -108,6 +109,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val arrivalClose = AutoCloser(scope, ARRIVAL_CLOSE_MILLIS) { if (!active && arrived) clearRoute() }
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
+    /** Points RiderNav forced routes through to keep them on cycle tracks. */
+    private val trackViaPoints = mutableListOf<Point>()
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
     private val offline = OfflineMaps(navigation) { offlineState = it }
@@ -649,8 +652,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             status = "Search and select the To address first."
             return
         }
-        if (origin == null) {
-            status = if (fromGps) "Waiting for GPS. Enable phone location and allow precise location." else "Search and select the From address first."
+        if (origin == null && !fromGps) {
+            status = "Search and select the From address first."
             return
         }
         routeSerial++
@@ -662,6 +665,30 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         selectedIndex = 0
         routeRevision++
         clearCrossHere()
+        if (!fromGps) {
+            requestRoutesFrom(origin!!, null, serial, target, startWhenReady)
+            return
+        }
+        // From GPS: the last known position can be minutes old (e.g. the previous drop-off, while
+        // the app sat in the background), so get a fresh fix first.
+        status = "Getting your position…"
+        scope.launch {
+            val fix = if (hasLocationPermission()) runCatching { freshFix.get() }.getOrNull() else null
+            if (serial != routeSerial || closed) return@launch
+            val here = fix?.let { Point.fromLngLat(it.longitude, it.latitude) } ?: origin
+            if (here == null) {
+                routing = false
+                status = "Waiting for GPS. Enable phone location and allow precise location."
+                return@launch
+            }
+            if (fix != null && !active) currentPoint = here
+            val heading = fix?.takeIf { it.hasBearing() && it.hasSpeed() && it.speed >= 2f }?.bearing?.toDouble()
+            requestRoutesFrom(here, heading, serial, target, startWhenReady)
+        }
+    }
+
+    private fun requestRoutesFrom(origin: Point, heading: Double?, serial: Long, target: RiderAddress,
+                                  startWhenReady: Boolean) {
         previewOrigin = origin
         status = "Calculating cycling routes…"
         requestId = planner.requestRoutes(
@@ -688,7 +715,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                     routing = false
                     status = "Route request cancelled."
                 }
-            }
+            },
+            originBearing = heading
         )
     }
 
@@ -745,7 +773,13 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
                 (if (alone.size > 1) attempt(alone.map { it.first }) else null)
                     ?: alone.minByOrNull { it.second!!.directionsRoute.duration() }?.second
             }
-            if (better == null) found else listOf(better) + found.drop(1)
+            if (better == null) found else {
+                better.directionsRoute.routeOptions()?.coordinatesList()?.let { coordinates ->
+                    trackViaPoints += coordinates.drop(1).dropLast(1)
+                    while (trackViaPoints.size > 60) trackViaPoints.removeAt(0)
+                }
+                listOf(better) + found.drop(1)
+            }
         } ?: found
     }
 
@@ -761,7 +795,17 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (!trackChecked.add(route.id)) return
         scope.launch {
             val origin = routeLine(route).firstOrNull() ?: return@launch
-            val result = preferTracks(origin, found)
+            val options = route.directionsRoute.routeOptions()
+            val coordinates = options?.coordinatesList().orEmpty()
+            // A reroute keeps the old forced cycle-track points, which would send the rider back to
+            // them however far they've gone another way. Plan afresh without them.
+            val start = if (TrackPreference.onlyTrackPoints(coordinates.drop(1).dropLast(1), trackViaPoints)) {
+                val target = destination ?: return@launch
+                val heading = options?.bearingsList()?.firstOrNull()?.angle()
+                runCatching { planner.routes(origin, coordinates.last(), target.streetAddress, originBearing = heading) }
+                    .getOrNull()?.filter { !blocked(it) }?.takeIf { it.isNotEmpty() } ?: found
+            } else found
+            val result = preferTracks(origin, start)
             if (result.first() != route && active && !closed && !avoiding && routes.firstOrNull()?.id == route.id) {
                 navigation.setNavigationRoutes(result)
             }

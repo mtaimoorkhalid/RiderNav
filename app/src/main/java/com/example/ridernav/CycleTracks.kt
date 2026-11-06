@@ -110,6 +110,13 @@ object TrackPreference {
         return result
     }
 
+    /**
+     * True when every forced point of a route is one RiderNav added for a cycle track. After the
+     * rider leaves such a route, those points would pull every reroute back to them.
+     */
+    fun onlyTrackPoints(vias: List<Point>, trackPoints: Collection<Point>, within: Double = 3.0): Boolean =
+        vias.isNotEmpty() && vias.all { via -> trackPoints.any { RouteGeometry.distanceMeters(via, it) <= within } }
+
     private fun angleBetween(a: Double, b: Double): Double = kotlin.math.abs(((a - b) + 540.0).mod(360.0) - 180.0)
 
     /** Flat metres around [origin]; plenty accurate over a city. */
