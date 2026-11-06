@@ -1722,7 +1722,7 @@ class MainActivity : ComponentActivity() {
                     Modifier.weight(1f), selected = model.avoidGravel, onClick = model::toggleAvoidGravel)
             }
             OfflineMapCard()
-            if (BuildConfig.RECORD_RIDES) RideDataCard()
+            RideDataCard()
             // Voice, location and overview have their own buttons on the map, so they are not repeated here.
             if (model.active) ControlTile("Repeat turn",
                 if (model.voiceEnabled) "Say the next instruction again" else "Turn voice on to use this",
@@ -1807,8 +1807,9 @@ class MainActivity : ComponentActivity() {
         Surface(shape = RoundedCornerShape(16.dp), color = FieldGrey, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Ride data", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    Text(if (exporting) "Packing…" else "Recorded on every ride · $summary",
+                    Text(if (BuildConfig.RECORD_RIDES) "Ride data" else "Trip log", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(if (exporting) "Packing…" else if (BuildConfig.RECORD_RIDES) "Recorded on every ride · $summary"
+                        else "Only on this phone · send it to report a bad trip · $summary",
                         fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
                 }
                 OutlinedButton(enabled = !exporting, onClick = {
@@ -1818,7 +1819,7 @@ class MainActivity : ComponentActivity() {
                             .onSuccess { startActivity(Intent.createChooser(it, "Export ride data")) }
                         exporting = false
                     }
-                }) { Text("Export", color = Blue) }
+                }) { Text(if (BuildConfig.RECORD_RIDES) "Export" else "Send", color = Blue) }
             }
         }
     }

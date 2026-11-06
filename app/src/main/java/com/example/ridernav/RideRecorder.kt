@@ -185,10 +185,13 @@ class GpsTap(context: Context, private val onFix: (Location) -> Unit) {
 }
 
 /**
- * Recording during rides, plus export: [RideLog] with the Android parts around it. When not
- * [enabled] (the stable app) it records nothing, not even GPS.
+ * Recording during rides, plus export: [RideLog] with the Android parts around it.
+ * [full] (Lab) records everything; otherwise (the stable app) it keeps a small trip log, enough to
+ * see what went wrong on a trip: trips, routes without voice and banner text, the matched position
+ * every 2 s, reroutes and turn instructions. No raw GPS, sensors or map tiles. Kept until deleted.
  */
-class RideRecorder(private val context: Context, private val enabled: Boolean = true) {
+class RideRecorder(private val context: Context, private val full: Boolean = true) {
+    private var lastMatchAt = 0L
     val dir: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "rides")
     private val tilesDir = File(dir, "tiles")
     private val log by lazy { RideLog(dir, header = ::header) }
@@ -196,11 +199,11 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
     private val sensors = RideSensors(context) { kind, fields -> log.write(kind, fields) }
     private val archivedTiles = HashSet<String>()
 
-    val legOpen: Boolean get() = enabled && log.legId != null
+    val legOpen: Boolean get() = log.legId != null
 
     init {
         // Finished days are packed in the background; today's file keeps being written plainly.
-        if (enabled) Thread {
+        Thread {
             RideLog.compressFinishedDays(dir, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
         }.apply { isDaemon = true; name = "ride-pack" }.start()
     }
@@ -211,10 +214,11 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
         }.getOrNull() ?: "?")
         .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
         .put("android", Build.VERSION.SDK_INT)
+        .put("edition", if (full) "lab" else "stable")
 
     fun startLeg(fields: JSONObject, listenToGps: Boolean) {
-        if (!enabled) return
         log.startLeg(fields)
+        if (!full) return
         if (listenToGps) gps.start() else gps.stop()
         sensors.start()
     }
@@ -227,14 +231,38 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
     }
 
     fun write(kind: String, fields: JSONObject = JSONObject(), always: Boolean = false) {
-        if (enabled) log.write(kind, fields, always)
+        if (!full) {
+            if (kind == "match") {
+                val now = System.currentTimeMillis()
+                if (now - lastMatchAt < 2_000) return
+                lastMatchAt = now
+            }
+            if (kind == "routes") fields.optJSONArray("new")?.let { routes ->
+                for (i in 0 until routes.length()) routes.optJSONObject(i)?.let(::trimRoute)
+            }
+        }
+        log.write(kind, fields, always)
+    }
+
+    /** The trip log keeps the route line, distances and turns, not the voice and banner text. */
+    private fun trimRoute(route: JSONObject) {
+        route.optJSONArray("legs")?.let { legs ->
+            for (l in 0 until legs.length()) legs.optJSONObject(l)?.optJSONArray("steps")?.let { steps ->
+                for (st in 0 until steps.length()) steps.optJSONObject(st)?.apply {
+                    remove("voiceInstructions")
+                    remove("bannerInstructions")
+                    remove("intersections")
+                }
+            }
+            for (l in 0 until legs.length()) legs.optJSONObject(l)?.remove("annotation")
+        }
     }
 
     fun event(name: String, fields: JSONObject = JSONObject()) = write("event", fields.put("name", name))
 
     /** Keeps a dated copy of each map tile used for the cycle-track check, for reproducible training. */
     fun archiveTile(name: String, source: File) {
-        if (!enabled) return
+        if (!full) return
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val key = "$day/$name"
         synchronized(archivedTiles) { if (!archivedTiles.add(key)) return }
@@ -254,7 +282,7 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
 
     /** Zips all ride data and returns a share intent for it. */
     fun exportIntent(): Intent {
-        if (enabled) log.flush()
+        log.flush()
         Thread.sleep(200)
         val outDir = File(context.cacheDir, "export").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
         val zip = File(outDir, "ridernav-rides-" + SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(Date()) + ".zip")
@@ -276,7 +304,7 @@ class RideRecorder(private val context: Context, private val enabled: Boolean = 
     fun close() {
         gps.stop()
         sensors.stop()
-        if (enabled) log.close()
+        log.close()
     }
 }
 

@@ -81,7 +81,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val trackMap = CycleTrackMap(token, application)
     private val freshFix = FreshFix(application)
     /** The ride log for learning from the rider. */
-    private val recorder = RideRecorder(application, enabled = BuildConfig.RECORD_RIDES)
+    private val recorder = RideRecorder(application, full = BuildConfig.RECORD_RIDES)
     private var arrival: ArrivalDetector? = null
     /** Mapbox's own routes for the current preview, before the cycle-track check changed them. */
     private var plannedRoutes: List<NavigationRoute> = emptyList()
