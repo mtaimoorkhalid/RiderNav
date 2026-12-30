@@ -29,7 +29,7 @@ fun RideDataCard(model: RiderViewModel) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(if (BuildConfig.RECORD_RIDES) "Ride data" else "Trip log", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Text(if (exporting) "Packing…" else if (BuildConfig.RECORD_RIDES) "Recorded on every ride · $summary"
+                Text(if (exporting) "Packing…" else if (BuildConfig.RECORD_RIDES) "Only on this phone · export it yourself · $summary"
                     else "Only on this phone · send it to report a bad trip · $summary",
                     fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 2.dp))
             }
