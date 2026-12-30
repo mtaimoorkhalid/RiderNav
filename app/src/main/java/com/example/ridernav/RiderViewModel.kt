@@ -8,17 +8,46 @@ import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
-import android.location.Location as AndroidLocation
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import com.example.ridernav.map.OfflineMaps
+import com.example.ridernav.map.OfflineState
+import com.example.ridernav.navigation.AutoCloser
+import com.example.ridernav.navigation.BikeRoutePlanner
+import com.example.ridernav.navigation.ClosedPaths
+import com.example.ridernav.navigation.CrossHere
+import com.example.ridernav.navigation.CycleTrackMap
+import com.example.ridernav.navigation.DetourFinder
+import com.example.ridernav.navigation.FreshFix
+import com.example.ridernav.navigation.RouteGeometry
+import com.example.ridernav.navigation.RouteLoops
+import com.example.ridernav.navigation.SpeedReading
+import com.example.ridernav.navigation.TrackRouter
+import com.example.ridernav.navigation.TurnBuzzer
+import com.example.ridernav.navigation.VoiceGuide
+import com.example.ridernav.navigation.distanceBetween
+import com.example.ridernav.navigation.formatDistance
+import com.example.ridernav.navigation.minutes
+import com.example.ridernav.navigation.routeLine
+import com.example.ridernav.navigation.routeSummary
+import com.example.ridernav.recording.AppLog
+import com.example.ridernav.recording.ArrivalDetector
+import com.example.ridernav.recording.RideRecorder
+import com.example.ridernav.recording.json
+import com.example.ridernav.recording.toJson
+import com.example.ridernav.search.AddressField
+import com.example.ridernav.search.AddressSearch
+import com.example.ridernav.search.ExternalDestination
+import com.example.ridernav.search.ExternalDestinationParser
+import com.example.ridernav.search.RiderAddress
+import com.example.ridernav.search.SavedPlace
+import com.example.ridernav.ui.TurnSign
 import com.mapbox.common.MapboxOptions
 import com.mapbox.common.location.Location
-import com.mapbox.geojson.LineString
 import com.mapbox.geojson.Point
-import com.mapbox.navigation.core.routealternatives.AlternativeRouteMetadata
 import com.mapbox.navigation.base.options.NavigationOptions
 import com.mapbox.navigation.base.route.NavigationRoute
 import com.mapbox.navigation.base.trip.model.RouteProgress
@@ -29,31 +58,27 @@ import com.mapbox.navigation.core.directions.session.RoutesObserver
 import com.mapbox.navigation.core.replay.route.ReplayRouteOptions
 import com.mapbox.navigation.core.replay.route.ReplayRouteSession
 import com.mapbox.navigation.core.replay.route.ReplayRouteSessionOptions
+import com.mapbox.navigation.core.routealternatives.AlternativeRouteMetadata
 import com.mapbox.navigation.core.trip.session.LocationMatcherResult
 import com.mapbox.navigation.core.trip.session.LocationObserver
 import com.mapbox.navigation.core.trip.session.RouteProgressObserver
 import com.mapbox.navigation.core.trip.session.VoiceInstructionsObserver
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.json.JSONObject
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.math.ceil
-import kotlin.math.roundToInt
 
 enum class MapTheme { AUTO, DAY, NIGHT }
 
@@ -112,8 +137,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     private val arrivalClose = AutoCloser(scope, ARRIVAL_CLOSE_MILLIS) { if (!active && arrived) clearRoute() }
     /** Reroutes already checked for cycle tracks, so each is only tried once. */
     private val trackChecked = HashSet<String>()
-    /** Points RiderNav forced routes through to keep them on cycle tracks. */
-    private val trackViaPoints = mutableListOf<Point>()
     private val voice = VoiceGuide(application) { voiceStatus = it }
     private val prefs = application.getSharedPreferences("rider", Context.MODE_PRIVATE)
     private val offline = OfflineMaps(navigation) { offlineState = it }
@@ -125,6 +148,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     /** Where the rider was when they last touched the map; distance from here triggers auto-follow. */
     private var freeLookAnchor: Point? = null
     private val closures = ClosedPaths.fromJson(prefs.getString("closedPaths", null))
+    private val detours = DetourFinder(planner, closures)
+    private val trackRouter = TrackRouter(planner, trackMap, detours)
     private var lastAvoidAt = 0L
     private var searchJob: Job? = null
     private var searchSerial = 0L
@@ -320,7 +345,7 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             logRoutes(update.reason, update.navigationRoutes)
             findCrossHere(update.navigationRoutes.first())
             val now = System.currentTimeMillis()
-            if (!avoiding && now - lastAvoidAt > 20_000 && blocked(update.navigationRoutes.first())) {
+            if (!avoiding && now - lastAvoidAt > 20_000 && detours.blocked(update.navigationRoutes.first())) {
                 avoidClosures(announce = false)
             } else if (update.reason == RoutesExtra.ROUTES_UPDATE_REASON_REROUTE) {
                 keepOnTracks(update.navigationRoutes)
@@ -736,13 +761,13 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
      */
     private suspend fun useRoutes(serial: Long, origin: Point, target: RiderAddress,
                                   found: List<NavigationRoute>, startWhenReady: Boolean) {
-        var usable = found.filter { !blocked(it) }
+        var usable = found.filter { !detours.blocked(it) }
         if (usable.isEmpty()) {
             status = "Finding a way around a closed path\u2026"
-            usable = runCatching { detour(origin, target, found.first()) }.getOrDefault(emptyList())
+            usable = runCatching { detours.around(origin, target, found.first()) }.getOrDefault(emptyList())
         } else {
             status = "Checking cycle tracks\u2026"
-            usable = preferTracks(origin, usable)
+            usable = trackRouter.prefer(origin, usable)
         }
         if (serial != routeSerial || closed) return
         plannedRoutes = found
@@ -758,60 +783,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         if (startWhenReady || fromGps) beginGuidance(practice = practiceOnStart.also { practiceOnStart = false })
     }
 
-    /**
-     * Prefer cycle tracks: where the best of [found] rides a road with a cycle track right beside
-     * it going the same way, try the same ride forced onto the track (ending on it when the road
-     * part runs to the destination). Kept only if at most a minute slower, with no extra U-turns.
-     */
-    private suspend fun preferTracks(origin: Point, found: List<NavigationRoute>): List<NavigationRoute> {
-        val main = found.firstOrNull() ?: return found
-        if (main.directionsRoute.routeOptions()?.coordinatesList()?.size != 2) return found
-        val started = System.currentTimeMillis()
-        var stretchCount = 0
-        val result = withTimeoutOrNull(8_000) {
-            val line = routeLine(main)
-            val ways = runCatching { trackMap.waysAlong(line) }.getOrNull() ?: return@withTimeoutOrNull found
-            val stretches = withContext(Dispatchers.Default) { TrackPreference.stretches(line, ways) }
-                .take(MAX_TRACK_POINTS)
-            stretchCount = stretches.size
-            if (stretches.isEmpty()) return@withTimeoutOrNull found
-            suspend fun attempt(picked: List<TrackStretch>): NavigationRoute? {
-                val end = picked.lastOrNull { it.atEnd }
-                val vias = picked.filter { !it.atEnd }.map { it.trackPoint to it.bearing }
-                return runCatching { planner.routesThrough(main, vias, end?.let { it.trackPoint to it.bearing }) }
-                    .getOrNull()?.firstOrNull()?.takeIf { goodTrackRoute(it, main, origin) }
-            }
-            // All at once first; if that fails, each alone, then the ones that worked together.
-            val better = attempt(stretches) ?: if (stretches.size == 1) null else {
-                val alone = coroutineScope { stretches.map { async { it to attempt(listOf(it)) } }.awaitAll() }
-                    .filter { it.second != null }
-                (if (alone.size > 1) attempt(alone.map { it.first }) else null)
-                    ?: alone.minByOrNull { it.second!!.directionsRoute.duration() }?.second
-            }
-            if (better == null) found else {
-                better.directionsRoute.routeOptions()?.coordinatesList()?.let { coordinates ->
-                    trackViaPoints += coordinates.drop(1).dropLast(1)
-                    while (trackViaPoints.size > 60) trackViaPoints.removeAt(0)
-                }
-                listOf(better) + found.drop(1)
-            }
-        }
-        // Whether the cycle-track check helped, and what it cost (app log).
-        AppLog.event("tracks", JSONObject().put("ms", System.currentTimeMillis() - started)
-            .put("stretches", stretchCount)
-            .put("outcome", when { result == null -> "timeout"; result.first() != main -> "kept"
-                stretchCount == 0 -> "none"; else -> "rejected" })
-            .put("baseSeconds", main.directionsRoute.duration())
-            .put("newSeconds", result?.firstOrNull()?.takeIf { it != main }?.directionsRoute?.duration()))
-        return result ?: found
-    }
-
-    private fun goodTrackRoute(candidate: NavigationRoute, base: NavigationRoute, origin: Point): Boolean =
-        !blocked(candidate) &&
-            candidate.directionsRoute.duration() <= base.directionsRoute.duration() + 60.0 &&
-            candidate.directionsRoute.distance() <= base.directionsRoute.distance() * 1.3 + 100.0 &&
-            uTurns(candidate, origin) <= uTurns(base, origin)
-
     /** After a reroute, the same cycle-track check; the new route is swapped in if it's better. */
     private fun keepOnTracks(found: List<NavigationRoute>) {
         val route = found.firstOrNull() ?: return
@@ -822,15 +793,15 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
             val coordinates = options?.coordinatesList().orEmpty()
             // A reroute keeps the old forced cycle-track points, which would send the rider back to
             // them however far they've gone another way. Plan afresh without them.
-            val start = if (TrackPreference.onlyTrackPoints(coordinates.drop(1).dropLast(1), trackViaPoints)) {
+            val start = if (trackRouter.addedAll(coordinates.drop(1).dropLast(1))) {
                 val target = destination ?: return@launch
                 val heading = options?.bearingsList()?.firstOrNull()?.angle()
                 (runCatching { planner.routes(origin, coordinates.last(), target.streetAddress, originBearing = heading,
-                    purpose = "replan") }.getOrNull()?.filter { !blocked(it) }?.takeIf { it.isNotEmpty() } ?: found)
+                    purpose = "replan") }.getOrNull()?.filter { !detours.blocked(it) }?.takeIf { it.isNotEmpty() } ?: found)
                     .also { fresh -> AppLog.event("replan", JSONObject().put("staleMeters", route.directionsRoute.distance())
                         .put("freshMeters", fresh.first().directionsRoute.distance()).put("replaced", fresh !== found)) }
             } else found
-            val result = preferTracks(origin, start)
+            val result = trackRouter.prefer(origin, start)
             if (result.first() != route && active && !closed && !avoiding && routes.firstOrNull()?.id == route.id) {
                 navigation.setNavigationRoutes(result)
             }
@@ -901,72 +872,6 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
     fun rideDataSummary(): String = recorder.summary()
 
     suspend fun exportRideData(): android.content.Intent = withContext(Dispatchers.IO) { recorder.exportIntent() }
-
-    private fun routeLine(route: NavigationRoute): List<Point> = route.directionsRoute.geometry()?.let {
-        runCatching { LineString.fromPolyline(it, 6).coordinates() }.getOrNull()
-    }.orEmpty()
-
-    private fun blocked(route: NavigationRoute): Boolean = closures.blocks(routeLine(route))
-
-    /**
-     * Tries routes forced through points all around the closure (8 directions, near and far)
-     * and returns up to three clear ones, best first: the best is ridden, the others are shown
-     * faded so the rider can tap one. If every detour runs into another closure, a second round
-     * also goes around that one.
-     */
-    private suspend fun detour(origin: Point, target: RiderAddress, through: NavigationRoute): List<NavigationRoute> {
-        val firstRound = detoursAround(origin, target, through, keep = emptyList(),
-            distances = listOf(80.0, 160.0, 300.0))
-        val clear = bestClear(firstRound.map { it.first }, origin)
-        if (clear.isNotEmpty()) return clear
-        val secondRound = firstRound.sortedBy { detourCost(it.first, origin) }.take(3).flatMap { (route, vias) ->
-            detoursAround(origin, target, route, keep = vias, distances = listOf(150.0))
-        }
-        return bestClear(secondRound.map { it.first }, origin)
-    }
-
-    /** Clear routes, cheapest first, without near-duplicates. */
-    private fun bestClear(routes: List<NavigationRoute>, origin: Point): List<NavigationRoute> =
-        routes.filter { !blocked(it) }
-            .sortedBy { detourCost(it, origin) }
-            .distinctBy { (it.directionsRoute.distance() / 25).toInt() to (it.directionsRoute.duration() / 15).toInt() }
-            .take(3)
-
-    /**
-     * Riding time plus five minutes for every U-turn after the start, so a detour that doubles
-     * back loses to one that flows. Turning around right where the rider stands is often the
-     * real way out of a closure, so U-turns near the start are free.
-     */
-    private fun detourCost(route: NavigationRoute, origin: Point): Double =
-        route.directionsRoute.duration() + uTurns(route, origin) * 300.0
-
-    private fun uTurns(route: NavigationRoute, origin: Point): Int =
-        route.directionsRoute.legs().orEmpty().flatMap { it.steps().orEmpty() }.count { step ->
-            val maneuver = step.maneuver()
-            (maneuver.modifier() == "uturn" || maneuver.type() == "uturn") &&
-                distanceBetween(maneuver.location(), origin) > 40.0
-        }
-
-    /** Routes via points beside the first closure on [through], plus any [keep] vias; each with its vias. */
-    private suspend fun detoursAround(origin: Point, target: RiderAddress, through: NavigationRoute,
-                                      keep: List<Point>, distances: List<Double>): List<Pair<NavigationRoute, List<Point>>> {
-        val line = routeLine(through)
-        val hit = closures.firstHit(line) ?: return emptyList()
-        val heading = RouteGeometry.bearingNear(hit, line)
-        // A ring of points around the closure, so short ways round (like the next street over)
-        // are tried as well as wide loops.
-        val options = distances.flatMap { meters ->
-            (0 until 8).map { i -> RouteGeometry.offset(hit, heading + i * 45.0, meters) }
-        }.map { via -> (keep + via).sortedBy { RouteGeometry.distanceMeters(origin, it) } }
-        return coroutineScope {
-            options.map { vias ->
-                async {
-                    runCatching { planner.routes(origin, target.point, target.streetAddress, vias) }
-                        .getOrDefault(emptyList()).map { it to vias }
-                }
-            }.awaitAll()
-        }.flatten()
-    }
 
     /**
      * "Cross here": if the route rides out and comes back on the other side of a road (within
@@ -1077,8 +982,8 @@ class RiderViewModel(application: Application) : AndroidViewModel(application) {
         scope.launch {
             try {
                 val direct = planner.routes(here, target.point, target.streetAddress)
-                val clear = direct.filter { !blocked(it) }
-                val result = clear.ifEmpty { detour(here, target, direct.first()) }
+                val clear = direct.filter { !detours.blocked(it) }
+                val result = clear.ifEmpty { detours.around(here, target, direct.first()) }
                 if (!active || closed) return@launch
                 if (result.isNotEmpty()) {
                     navigation.setNavigationRoutes(result)
@@ -1467,21 +1372,5 @@ private const val EXACT_ADDRESS_METERS = 15.0
 /** How long "You have arrived" shows before the trip closes by itself. */
 private const val ARRIVAL_CLOSE_MILLIS = 5_000L
 
-/** At most this many cycle-track points are forced into one route. */
-private const val MAX_TRACK_POINTS = 6
-
 /** Walking pace while pushing a moped, in metres per second (about 4.3 km/h). */
 private const val WALK_SPEED = 1.2
-
-fun formatDistance(meters: Double): String {
-    if (!meters.isFinite()) return "—"
-    val value = meters.coerceAtLeast(0.0)
-    return if (value < 1000) "${value.roundToInt()} m" else String.format(Locale.UK, "%.1f km", value / 1000)
-}
-fun minutes(seconds: Double): Int = if (seconds.isFinite()) ceil(seconds.coerceAtLeast(0.0) / 60).toInt().coerceAtLeast(1) else 0
-fun routeSummary(route: NavigationRoute): String = "${formatDistance(route.directionsRoute.distance())} · ${minutes(route.directionsRoute.duration())} min"
-fun distanceBetween(a: Point, b: Point): Double {
-    val distance = FloatArray(1)
-    AndroidLocation.distanceBetween(a.latitude(), a.longitude(), b.latitude(), b.longitude(), distance)
-    return distance[0].toDouble()
-}
