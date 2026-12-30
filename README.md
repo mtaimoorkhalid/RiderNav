@@ -7,11 +7,20 @@ I delivered food by moped. Google Maps took me through parks, where I disturbed 
 So I built my own app around how a delivery works: get the address, find a sensible way there, and stop at the right door.
 
 <p>
-  <img src="screenshots/routes.png" width="240" alt="Two routes to the same address, with time and distance">
-  <img src="screenshots/ride.png" width="240" alt="During a ride: next turn, the one after it, speed and arrival time">
+  <img src="screenshots/ride.png" width="240" alt="Riding with building numbers, restaurants and shops on the map">
+  <img src="screenshots/last-stretch.png" width="240" alt="Near the destination, with the last 24 metres to the door as a dotted line">
+  <img src="screenshots/night.png" width="240" alt="The night map">
 </p>
 
-Choosing a route, and a practice ride with simulated GPS.
+Practice rides on Södermalm with simulated GPS: building numbers and restaurants along the way, the last 24 m to the door as a dotted line, and the night map.
+
+<p>
+  <img src="screenshots/routes.png" width="240" alt="Two routes with time and distance">
+  <img src="screenshots/search.png" width="240" alt="Businesses registered at the address you type">
+  <img src="screenshots/settings.png" width="240" alt="Zoom, follow distance, map style, turn vibration and gravel">
+</p>
+
+Choosing between routes, searching an address and the businesses registered there, and the controls.
 
 ## The map tells you where you are
 
@@ -55,7 +64,7 @@ It starts from Mapbox's cycling routes and corrects them:
 
 ## At the door
 
-- The destination building is filled in red
+- The destination building is filled in red once the map stands still
 - The entrance is marked when it is on the map
 - When the bike route stops short, for example at a car park, the last stretch is drawn as a dotted line with its length
 - The trip closes by itself after five seconds, or the next stop starts
