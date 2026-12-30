@@ -7,10 +7,9 @@ I worked as a food courier on a moped. Google Maps took me through parks, where 
 <p>
   <img src="screenshots/routes.png" width="240" alt="Two routes to the same address, with time and distance">
   <img src="screenshots/ride.png" width="240" alt="During a ride: next turn, the one after it, speed and arrival time">
-  <img src="screenshots/settings.png" width="240" alt="Offline map, closed paths and ride settings">
 </p>
 
-Choosing a route, a practice ride with simulated GPS, and the controls with two streets marked closed.
+Choosing a route, and a practice ride with simulated GPS.
 
 ## How it picks a route
 
