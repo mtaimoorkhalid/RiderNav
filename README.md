@@ -102,4 +102,4 @@ The code is in `app/src/main/java/com/example/ridernav`. The routes are in `navi
 
 ## License
 
-All rights reserved. You can read the code, but if you want to use any of it, please ask me first and give me credit. See [LICENSE](LICENSE).
+You're welcome to read the code and learn from it. If you'd like to use it in your own project, please send me a message first. I'm happy to hear from you. The details are in the [LICENSE](LICENSE) file.
