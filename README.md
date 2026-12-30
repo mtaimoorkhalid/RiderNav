@@ -4,6 +4,14 @@ An Android navigation app for riding a moped in Stockholm, built because Google 
 
 I worked as a food courier on a moped. Google Maps took me through parks, where I disturbed people, onto paths where only bicycles are allowed, and into passages too narrow for a moped. RiderNav is my own app for getting to the door without those awkward paths.
 
+<p>
+  <img src="screenshots/routes.png" width="240" alt="Two routes to the same address, with time and distance">
+  <img src="screenshots/ride.png" width="240" alt="During a ride: next turn, the one after it, speed and arrival time">
+  <img src="screenshots/settings.png" width="240" alt="Offline map, closed paths and ride settings">
+</p>
+
+Choosing a route, a practice ride with simulated GPS, and the controls with two streets marked closed.
+
 ## How it picks a route
 
 It starts from Mapbox's cycling routes and corrects them:
